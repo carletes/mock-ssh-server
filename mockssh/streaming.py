@@ -44,9 +44,10 @@ class StreamTransfer:
                       process_stream.write, process_stream.flush,
                       on_eof=process_stream.close)
 
-    @staticmethod
-    def process_to_ssh(process_stream, write_func):
-        return Stream(process_stream, process_stream.readline, write_func, lambda: None)
+    def process_to_ssh(self, process_stream, write_func):
+        return Stream(process_stream,
+                      lambda: process_stream.read1(self.BUFFER_SIZE),
+                      write_func, lambda: None)
 
     def run(self):
         if sys.platform == "win32":

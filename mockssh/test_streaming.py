@@ -112,3 +112,26 @@ def test_openssh_stdin_eof(server, user_key_path, tmp_path, child_processes):
     assert result.returncode == 7, result.stderr
     assert result.stdout == payload
     assert result.stderr == b''
+
+
+@pytest.mark.parametrize('stderr_output', [False, True])
+def test_unterminated_output_before_stdin_eof(server, child_processes, tmp_path,
+                                            stderr_output):
+    script = tmp_path / 'partial_output.py'
+    script.write_text(
+        'import sys\n'
+        f'output = sys.{"stderr" if stderr_output else "stdout"}.buffer\n'
+        'output.write(b"ready")\n'
+        'output.flush()\n'
+        'sys.stdin.buffer.read()\n'
+        'output.write(b"done")\n'
+        'output.flush()\n')
+    command = f'"{sys.executable}" -u "{script}"'
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=5)
+        output = stderr if stderr_output else stdout
+        assert output.read(5) == b'ready'
+        stdin.channel.shutdown_write()
+        assert output.read() == b'done'
+        assert (stdout if stderr_output else stderr).read() == b''
+        assert stdout.channel.recv_exit_status() == 0
