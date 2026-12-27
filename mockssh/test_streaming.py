@@ -2,6 +2,13 @@ import random
 import string
 import sys
 import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import mockssh.server as server_module
 
 from mockssh.server import Server
 
@@ -47,3 +54,61 @@ def test_stdin_to_stderr(server: Server):
 
 def test_streaming_output(server: Server):
     streaming_test(server, _cat_command(), 1, 100)
+
+
+@pytest.fixture
+def child_processes(monkeypatch):
+    processes = []
+
+    def popen(*args, **kwargs):
+        process = subprocess.Popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(server_module, 'subprocess',
+                        SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE))
+    yield processes
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdin and not process.stdin.closed:
+            process.stdin.close()
+
+
+@pytest.mark.parametrize('payload', [b'', b'no trailing newline', b'line\n' * 25000],
+                         ids=['empty', 'unterminated', 'large'])
+@pytest.mark.parametrize('stderr_output', [False, True])
+def test_stdin_eof(server, child_processes, payload, stderr_output):
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(
+            _cat_command(stderr=stderr_output), timeout=5)
+        stdin.write(payload)
+        stdin.flush()
+        stdin.channel.shutdown_write()
+        assert stdout.read() == (b'' if stderr_output else payload)
+        assert stderr.read() == (payload if stderr_output else b'')
+        assert stdout.channel.recv_exit_status() == 0
+
+
+@pytest.mark.skipif(shutil.which('ssh') is None or sys.platform == 'win32',
+                    reason='requires a POSIX OpenSSH client')
+def test_openssh_stdin_eof(server, user_key_path, tmp_path, child_processes):
+    key = tmp_path / 'key'
+    shutil.copyfile(user_key_path, key)
+    key.chmod(0o600)
+    known_hosts = tmp_path / 'known_hosts'
+    public_key = Path(server_module.SERVER_KEY_PATH + '.pub').read_text()
+    known_hosts.write_text(f'[{server.host}]:{server.port} {public_key}')
+    payload = b'input without a final newline'
+    result = subprocess.run([
+        'ssh', '-F', os.devnull, '-i', str(key), '-p', str(server.port),
+        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'UserKnownHostsFile=' + str(known_hosts),
+        '-o', 'GlobalKnownHostsFile=' + os.devnull,
+        first_user(server) + '@' + server.host, 'cat; exit 7',
+    ], input=payload, capture_output=True, timeout=5)
+    assert result.returncode == 7, result.stderr
+    assert result.stdout == payload
+    assert result.stderr == b''
