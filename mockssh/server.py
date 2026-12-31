@@ -197,6 +197,13 @@ class Handler(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
     def forward(self, channel, destination):
+        def abort():
+            channel.close()
+            try:
+                destination.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
         def copy(source, target):
             try:
                 while self.transport.is_active() and not channel.closed:
@@ -213,10 +220,11 @@ class Handler(paramiko.ServerInterface):
                         except socket.timeout:
                             continue
                         if not sent:
+                            abort()
                             return
                         pending = pending[sent:]
             except (OSError, EOFError):
-                pass
+                abort()
             finally:
                 try:
                     target.shutdown(socket.SHUT_WR)

@@ -107,3 +107,33 @@ def test_forwarding_slow_reader(server):
         worker.join(15)
         assert not worker.is_alive()
         assert not errors
+
+
+def test_forwarding_destination_reset_stops_handler(server):
+    import struct
+    import sys
+    from mockssh.server import Handler
+
+    finished = threading.Event()
+
+    class TrackingHandler(Handler):
+        def forward(self, channel, destination):
+            try:
+                super().forward(channel, destination)
+            finally:
+                finished.set()
+
+    server.handler_cls = TrackingHandler
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        with server.client(next(iter(server.users))) as client:
+            with client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 12345)) as channel:
+                channel.settimeout(10)
+                destination = listener.accept()[0]
+                destination.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('hh' if sys.platform == 'win32' else 'ii', 1, 0))
+                destination.close()
+                assert channel.recv(1) == b''
+                assert finished.wait(5)
+                assert client.get_transport().is_active()
