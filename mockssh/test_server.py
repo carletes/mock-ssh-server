@@ -584,6 +584,76 @@ def test_accepted_socket_is_blocking(server: Server, monkeypatch: MonkeyPatch):
         assert received.get(timeout=5) == b"x"
 
 
+def copied_enter(self):
+    """Server.__enter__() of 0.9.1"""
+    self._socket = s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind((self.host, 0))
+    s.listen(5)
+    self._thread = t = threading.Thread(target=self._run)
+    t.daemon = True
+    t.start()
+    return self
+
+
+def copied_exit(self, *exc_info):
+    """Server.__exit__() of 0.9.1"""
+    try:
+        self._socket.shutdown(socket.SHUT_RDWR)
+        self._socket.close()
+    except Exception:
+        pass
+    self._socket = None
+    self._thread = None
+
+
+@pytest.mark.parametrize("own_exit", [False, True])
+def test_copied_enter(user_key_path: str, monkeypatch: MonkeyPatch, own_exit: bool):
+    errors: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    methods = {"__enter__": copied_enter}
+    if own_exit:
+        methods["__exit__"] = copied_exit
+    CopiedServer = type("CopiedServer", (Server,), methods)
+
+    # Also restarted, and stopped right after the start
+    server = CopiedServer({"user": user_key_path})
+    threads = []
+    for i in range(5):
+        with server:
+            threads.append(server._thread)
+        with server:
+            threads.append(server._thread)
+            with server.client("user") as c:
+                _, stdout, _ = c.exec_command(f"echo {i}", timeout=10)
+                assert int(stdout.read()) == i
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert not [e for e in errors if e.thread in threads]
+
+
+def test_copied_enter_can_stop_after_lost_client(user_key_path: str,
+                                                 monkeypatch: MonkeyPatch):
+    # The client is gone between select() and accept(), which must not wait
+    CopiedServer = type("CopiedServer", (Server,), {"__enter__": copied_enter})
+
+    class AlwaysReady(selectors.SelectSelector):
+        def select(self, timeout=None):
+            time.sleep(0.01)
+            return [(None, None)]
+
+    monkeypatch.setattr(selectors, "DefaultSelector", AlwaysReady)
+    server = CopiedServer({"user": user_key_path}).__enter__()
+    thread = server._thread
+    time.sleep(0.2)
+    stopper = threading.Thread(target=server.__exit__, daemon=True)
+    stopper.start()
+    stopper.join(timeout=5)
+    assert not stopper.is_alive()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
 def test_start_twice_closes_first_socket(user_key_path: str, monkeypatch: MonkeyPatch):
     server = Server({"user": user_key_path})
     run, second_started = server._run, threading.Event()

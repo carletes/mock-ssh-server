@@ -368,7 +368,18 @@ class Server(object):
         t.start()
         return self
 
-    def _run(self, sock):
+    def _run(self, sock=None):
+        if sock is None:
+            # From an __enter__() copied from 0.9.1, for example to choose the
+            # port. Its socket blocks, but accept() must not wait here.
+            with self._mockssh_socket_lock:
+                sock = self._socket
+                if sock is None:
+                    return  # Stopped already
+                try:
+                    sock.setblocking(False)
+                except OSError:
+                    return  # Closed by a copied __exit__()
         try:
             selector = selectors.DefaultSelector()
             try:
