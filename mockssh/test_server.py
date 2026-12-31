@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from typing import Tuple
+from typing import List, Tuple
 
 import paramiko
 import pytest
@@ -17,7 +17,8 @@ from pytest import raises
 
 import mockssh
 from _pytest.monkeypatch import MonkeyPatch
-from mockssh.server import Server
+from mockssh.server import Handler, Server
+from mockssh.streaming import StreamTransfer
 
 
 def test_ssh_session(server: Server):
@@ -81,6 +82,37 @@ def test_exit_status_after_signal(server: Server, signal: str, status: int):
         assert stdout.read() == b"out\n"
         assert stderr.read() == b"err\n"
         assert stdout.channel.recv_exit_status() == status
+
+
+def test_no_exit_status_on_closed_channel(server: Server, monkeypatch: MonkeyPatch):
+    handle_client = Handler.handle_client
+    run = StreamTransfer.run
+    finished = threading.Event()
+    closed = []
+    statuses: List[int] = []
+
+    def run_until_closed(self):
+        # The command ends after the client has closed the channel
+        run(self)
+        deadline = time.monotonic() + 30
+        while not self.channel.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        closed.append(self.channel.closed)
+
+    def handle_and_finish(self, channel):
+        channel.send_exit_status = statuses.append
+        handle_client(self, channel)
+        finished.set()
+
+    monkeypatch.setattr(StreamTransfer, "run", run_until_closed)
+    monkeypatch.setattr(Handler, "handle_client", handle_and_finish)
+
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("exit 3")
+        stdout.channel.close()
+        assert finished.wait(timeout=40)
+    assert closed == [True]
+    assert statuses == []
 
 
 def test_ssh_failed_commands(server: Server):
