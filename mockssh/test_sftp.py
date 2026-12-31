@@ -1,4 +1,5 @@
 import errno
+import io
 import os
 import shutil
 import stat
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import paramiko
 import pytest
@@ -171,10 +173,18 @@ def test_buffered_handle_is_flushed(server, hello_file: str, monkeypatch):
                 assert local.read() == b"Jello world"
 
 
-def test_append_and_read_with_own_file(server, hello_file: str, monkeypatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_append_and_read_with_own_file(server, hello_file: str, monkeypatch,
+                                       wrapped: bool):
     # Paramiko's own read() and write() would return the wrong part
     def open_file(path, flags):
-        return mockssh.sftp.SFTPHandle(open(hello_file, "a+b"), flags)
+        file_obj = open(hello_file, "a+b")
+        if wrapped:
+            # Has no seekable()
+            file_obj = SimpleNamespace(**{  # type: ignore[assignment]
+                name: getattr(file_obj, name)
+                for name in ("read", "write", "seek", "tell", "flush", "close")})
+        return mockssh.sftp.SFTPHandle(file_obj, flags)
 
     with open_with(server, monkeypatch, open_file) as client:
         with client.open_sftp().open(hello_file, "a+") as f:
@@ -183,6 +193,26 @@ def test_append_and_read_with_own_file(server, hello_file: str, monkeypatch):
             f.write(b"!")
             f.seek(4)
             assert f.read(3) == b"o w"
+
+
+def test_file_subclass_whose_write_returns_none(server, hello_file: str,
+                                                monkeypatch):
+    class Quiet(io.FileIO):
+        def write(self, data):
+            super().write(data)
+
+    def open_file(path, flags):
+        return mockssh.sftp.SFTPHandle(Quiet(hello_file, "r+"), flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        sftp = client.open_sftp()
+        channel = sftp.get_channel()
+        assert channel is not None
+        channel.settimeout(10)
+        with sftp.open(hello_file, "r+") as f:
+            f.write(b"J")
+    with open(hello_file, "rb") as local:
+        assert local.read() == b"Jello world"
 
 
 class InMemory:

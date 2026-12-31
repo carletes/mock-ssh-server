@@ -163,7 +163,7 @@ class _Users(collections.abc.MutableMapping):
         del self._userdata[uid]
 
     def __iter__(self):
-        return iter([uid for uid, user_data in self._userdata.items()
+        return iter([uid for uid, user_data in list(self._userdata.items())
                      if user_data.credential_type == "key"])
 
     def __len__(self):
@@ -171,6 +171,11 @@ class _Users(collections.abc.MutableMapping):
 
     def __repr__(self):
         return repr(dict(self))
+
+    def copy(self):
+        return dict(self)
+
+    __copy__ = copy
 
 
 class _Lock:

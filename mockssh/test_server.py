@@ -182,6 +182,11 @@ def test_users_mapping(user_key_path: str):
     assert dict(server._users) == {"key": (path, key)}
     assert "password" not in server._users
 
+    # A copy is a snapshot
+    for copied in server._users.copy(), copy.copy(server._users):
+        copied.clear()
+        assert "key" in server._users
+
     # For handlers that check something other than a key
     server._users["other"] = (None, None)
     assert server._users["other"] == (None, None)
@@ -194,6 +199,22 @@ def test_users_mapping(user_key_path: str):
     assert list(server.users) == ["new"]
     with server:
         server.client("new").close()
+
+
+def test_add_user_while_users_are_read(user_key_path: str):
+    server = Server({"a": user_key_path, "b": user_key_path})
+
+    user_data = server._userdata["a"]
+
+    class SlowUserData:
+        # Stands for another thread that adds a user at this moment
+        @property
+        def credential_type(self):
+            server._userdata.setdefault("c", user_data)
+            return "key"
+
+    server._userdata["a"] = SlowUserData()  # type: ignore[assignment]
+    assert list(server._users) == ["a", "b"]
 
 
 def test_own_check_channel_request_and_handle_client(server: Server,

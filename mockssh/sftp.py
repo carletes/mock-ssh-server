@@ -89,8 +89,10 @@ def set_attributes(file, attrs, path=None):
 
 
 def can_seek(file) -> bool:
-    """Whether file says that it can seek, as real files do."""
+    """Whether file can seek, as real files do."""
     seekable = getattr(file, "seekable", None)
+    if seekable is None:
+        return callable(getattr(file, "seek", None))
     # A mock would return something else than True
     return callable(seekable) and seekable() is True
 
@@ -134,8 +136,9 @@ class SFTPHandle(paramiko.SFTPHandle):
             writefile.seek(offset)
         if isinstance(writefile, io.FileIO):
             while data:
-                # An unbuffered file may write only a part
-                data = data[writefile.write(data):]
+                # An unbuffered file may write only a part. The write() of a
+                # subclass may return None.
+                data = data[writefile.write(data) or len(data):]
         else:
             writefile.write(data)
             writefile.flush()
