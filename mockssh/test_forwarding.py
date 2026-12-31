@@ -1,0 +1,73 @@
+import socket
+import threading
+
+import paramiko
+import pytest
+
+
+def test_forwarding_half_close(server):
+    listener = socket.socket()
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    listener.settimeout(10)
+    errors = []
+    payload = bytes(range(256)) * 4096
+
+    def target():
+        try:
+            with listener.accept()[0] as conn:
+                conn.settimeout(10)
+                data = bytearray()
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                assert bytes(data) == payload
+                conn.sendall(bytes(data)[::-1])
+        except Exception as error:
+            errors.append(error)
+        finally:
+            listener.close()
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    with server.client(next(iter(server.users))) as client:
+        with client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 12345)) as channel:
+            channel.settimeout(10)
+            channel.sendall(payload)
+            channel.shutdown_write()
+            received = bytearray()
+            while True:
+                chunk = channel.recv(65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+            assert bytes(received) == payload[::-1]
+    worker.join(10)
+    assert not worker.is_alive()
+    assert not errors
+
+
+def test_forwarding_connection_refused(server):
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        destination = listener.getsockname()
+    with server.client(next(iter(server.users))) as client:
+        with pytest.raises(paramiko.ChannelException) as error:
+            client.get_transport().open_channel('direct-tcpip', destination, ('127.0.0.1', 12345))
+        assert error.value.code == paramiko.OPEN_FAILED_CONNECT_FAILED
+
+
+def test_forwarding_client_disconnect_closes_destination(server):
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        client = server.client(next(iter(server.users)))
+        channel = client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 12345))
+        with listener.accept()[0] as destination:
+            destination.settimeout(10)
+            client.close()
+            assert destination.recv(1) == b''
+        channel.close()

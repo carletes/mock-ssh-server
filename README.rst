@@ -56,3 +56,19 @@ User configuration
 
 .. _paramiko: http://www.paramiko.org/
 .. _py.test:  https://docs.pytest.org/en/stable/
+
+TCP forwarding
+--------------
+
+Authenticated clients can open local TCP forwarding channels (``direct-tcpip``).
+For example, with a connected Paramiko client::
+
+    with client.get_transport().open_channel(
+        'direct-tcpip', ('127.0.0.1', target_port), ('127.0.0.1', 0)
+    ) as channel:
+        channel.sendall(b'request')
+        channel.shutdown_write()
+        response = channel.recv(4096)
+
+Destinations are reached from the server host. Connection failures are returned
+as SSH channel-open failures. Remote forwarding (``tcpip-forward``) is unsupported.

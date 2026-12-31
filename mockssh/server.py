@@ -139,23 +139,34 @@ class Handler(paramiko.ServerInterface):
         self.server = server
         self.thread = None
         self.command_queues = {}
+        self.forward_sockets = {}
         client, _ = client_conn
         self.transport = t = paramiko.Transport(client)
         t.add_server_key(paramiko.RSAKey(filename=SERVER_KEY_PATH))
         t.set_subsystem_handler("sftp", sftp.SFTPServer)
 
     def run(self):
-        self.transport.start_server(server=self)
-        while True:
-            channel = self.transport.accept()
-            if channel is None:
-                break
-            t = threading.Thread(target=self.handle_client, args=(channel,))
-            t.daemon = True
-            t.start()
+        try:
+            self.transport.start_server(server=self)
+            while True:
+                channel = self.transport.accept()
+                if channel is None:
+                    break
+                t = threading.Thread(target=self.handle_client, args=(channel,))
+                t.daemon = True
+                t.start()
+        finally:
+            self.transport.close()
+            for connection in list(self.forward_sockets.values()):
+                connection.close()
+            self.forward_sockets.clear()
 
     def handle_client(self, channel):
         try:
+            destination = self.forward_sockets.pop(channel.get_id(), None)
+            if destination is not None:
+                self.forward(channel, destination)
+                return
             command = self.command_queues[channel.get_id()].get(block=True)
             self.log.debug("Executing %s", command)
             if isinstance(command, bytes):
@@ -176,6 +187,43 @@ class Handler(paramiko.ServerInterface):
                 channel.close()
             except EOFError:
                 self.log.debug("Tried to close already closed channel")
+
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        try:
+            connection = socket.create_connection(destination, timeout=5)
+        except OSError:
+            return paramiko.OPEN_FAILED_CONNECT_FAILED
+        self.forward_sockets[chanid] = connection
+        return paramiko.OPEN_SUCCEEDED
+
+    def forward(self, channel, destination):
+        def copy(source, target):
+            try:
+                while self.transport.is_active() and not channel.closed:
+                    try:
+                        data = source.recv(32768)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    target.sendall(data)
+            except (OSError, EOFError):
+                pass
+            finally:
+                try:
+                    target.shutdown(socket.SHUT_WR)
+                except (OSError, EOFError):
+                    pass
+
+        destination.settimeout(0.5)
+        channel.settimeout(0.5)
+        reader = threading.Thread(target=copy, args=(channel, destination), daemon=True)
+        reader.start()
+        try:
+            copy(destination, channel)
+            reader.join()
+        finally:
+            destination.close()
 
     def check_auth_password(self, username, password):
         try:
