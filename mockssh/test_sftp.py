@@ -1,11 +1,13 @@
 import errno
 import os
+import shutil
 import stat
+import subprocess
 import sys
 
 import pytest
 from pytest import fixture, raises
-from paramiko.sftp import CMD_SETSTAT
+from paramiko.sftp import CMD_FSETSTAT, CMD_SETSTAT
 from paramiko.sftp_attr import SFTPAttributes
 from paramiko.sftp_client import SFTPClient
 
@@ -190,6 +192,168 @@ def test_chown_unsupported_keeps_mode(no_os_chown, sftp_client: SFTPClient, tmp_
     assert os.stat(test_file).st_mode == mode_before
 
 
+@fixture(params=["path", "handle"])
+def attribute_target(request, sftp_client: SFTPClient, tmp_dir: str):
+    """The object and the leading arguments to change attributes of a file"""
+    test_file = os.path.join(tmp_dir, "foo")
+    with open(test_file, "wb") as f:
+        f.write(b"hello world")
+    if request.param == "path":
+        yield test_file, sftp_client, (test_file,)
+    else:
+        with sftp_client.open(test_file, "r+") as handle:
+            yield test_file, handle, ()
+
+
+def test_utime(attribute_target):
+    test_file, target, args = attribute_target
+    target.utime(*args, (1000, 2000))
+    st = os.stat(test_file)
+    assert (st.st_atime, st.st_mtime) == (1000, 2000)
+
+
+@pytest.mark.parametrize("size, expected", [
+    (3, b"hel"),
+    (0, b""),
+    (13, b"hello world\0\0"),
+])
+def test_truncate(attribute_target, size: int, expected: bytes):
+    test_file, target, args = attribute_target
+    target.truncate(*args, size)
+    with open(test_file, "rb") as f:
+        assert f.read() == expected
+
+
+def test_change_mode(attribute_target):
+    # Windows only has a read-only flag
+    test_file, target, args = attribute_target
+    for mode in (0o444, 0o666):
+        target.chmod(*args, mode)
+        assert stat.S_IMODE(os.stat(test_file).st_mode) == mode
+
+
+def test_all_attributes_at_once(attribute_target, sftp_client: SFTPClient):
+    test_file, target, args = attribute_target
+    attrs = SFTPAttributes()
+    attrs.st_size = 3
+    attrs.st_mode = 0o444
+    attrs.st_atime, attrs.st_mtime = 1000, 2000
+    if sys.platform != "win32":
+        attrs.st_uid, attrs.st_gid = os.getuid(), os.getgid()
+
+    if args:
+        sftp_client._request(CMD_SETSTAT, test_file, attrs)  # type: ignore[attr-defined]
+    else:
+        sftp_client._request(CMD_FSETSTAT, target.handle, attrs)  # type: ignore[attr-defined]
+
+    st = os.stat(test_file)
+    assert (st.st_size, st.st_mtime) == (3, 2000)
+    assert stat.S_IMODE(st.st_mode) == 0o444
+    # Windows can't remove read-only files
+    os.chmod(test_file, 0o666)
+
+
+def test_extended_attribute_unsupported(sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    open(test_file, "w").close()
+    attrs = SFTPAttributes()
+    attrs.st_mtime = attrs.st_atime = 1000
+    attrs.attr = {"foo@example.com": "bar"}
+
+    with raises(IOError, match="Operation unsupported"):
+        sftp_client._request(CMD_SETSTAT, test_file, attrs)  # type: ignore[attr-defined]
+    assert os.stat(test_file).st_mtime != 1000
+
+
+def test_truncate_read_only_handle(sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    with open(test_file, "w") as f:
+        f.write("foo")
+    with sftp_client.open(test_file, "r") as handle:
+        with raises(IOError):
+            handle.truncate(0)
+    assert os.path.getsize(test_file) == 3
+
+
+def test_write_after_truncate(sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    with sftp_client.open(test_file, "w") as handle:
+        handle.write(b"hello world")
+        handle.flush()
+        handle.truncate(3)
+        handle.seek(3)
+        handle.write(b"p")
+    with open(test_file, "rb") as f:
+        assert f.read() == b"help"
+
+
+def test_utime_after_write(sftp_client: SFTPClient, tmp_dir: str):
+    # What scp -p does
+    test_file = os.path.join(tmp_dir, "foo")
+    with sftp_client.open(test_file, "w") as handle:
+        handle.write(b"hello world")
+        handle.flush()
+        handle.utime((1000, 2000))
+    assert os.stat(test_file).st_mtime == 2000
+
+
+@fixture
+def scp(server, user_key_path: str, tmp_path):
+    """Runs scp, or skips the test if there is none that uses SFTP."""
+    if shutil.which("scp") is None:
+        pytest.skip("requires scp")
+    # Without -s, OpenSSH before 9.0 does not use SFTP
+    usage = subprocess.run(["scp", "-s"], capture_output=True, text=True)
+    if "option -- s" in usage.stderr:
+        pytest.skip("this scp does not support SFTP")
+
+    # OpenSSH refuses keys that other users can read
+    key = tmp_path / "key"
+    shutil.copyfile(user_key_path, key)
+    key.chmod(0o600)
+
+    def run(*args):
+        return subprocess.run([
+            "scp", "-s", "-F", os.devnull, "-i", str(key), "-P", str(server.port),
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=" + os.devnull,
+            *args], capture_output=True, text=True, timeout=60)
+
+    return run
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="requires a POSIX OpenSSH client")
+@pytest.mark.parametrize("options", [[], ["-p"], ["-r", "-p"]],
+                         ids=["plain", "preserve", "recursive"])
+@pytest.mark.parametrize("direction", ["upload", "download"])
+def test_scp(scp, tmp_dir: str, options, direction: str):
+    source = os.path.join(tmp_dir, "source")
+    target = os.path.join(tmp_dir, "target")
+    copied = target
+    if "-r" in options:
+        os.mkdir(source)
+        copied = os.path.join(target, "file")
+    original = os.path.join(source, "file") if "-r" in options else source
+    shutil.copyfile(__file__, original)
+    os.chmod(original, 0o640)
+    os.utime(original, (1000, 2000))
+
+    remote = "sample-user@127.0.0.1:"
+    if direction == "upload":
+        result = scp(*options, source, remote + target)
+    else:
+        result = scp(*options, remote + source, target)
+
+    assert result.returncode == 0, result.stderr
+    assert files_equal(original, copied)
+    if "-p" in options:
+        st = os.stat(copied)
+        assert st.st_mtime == 2000
+        assert stat.S_IMODE(st.st_mode) == 0o640
+
+
 def test_handle_stat(sftp_client: SFTPClient, tmp_dir: str):
     test_file = os.path.join(tmp_dir, "foo")
     open(test_file, "w").write("X")
@@ -311,9 +475,7 @@ def test_drive_root(sftp_client: SFTPClient):
 
 
 @fixture(params=[("listdir_attr", "/"),
-                 ("readlink", "/etc"),
-                 ("truncate", "/etc/passwd", 0),
-                 ("utime", "/", (0, 0))])
+                 ("readlink", "/etc")])
 def unsupported_call(request):
     return request.param
 
