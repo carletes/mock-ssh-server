@@ -266,53 +266,66 @@ class Handler(paramiko.ServerInterface):
 
     def check_channel_direct_tcpip_request(self, chanid, origin, destination):
         try:
+            if not 0 <= destination[1] <= 65535:
+                return paramiko.OPEN_FAILED_CONNECT_FAILED
             connection = socket.create_connection(destination, timeout=5)
-        except OSError:
+        except (OSError, ValueError, OverflowError):
             return paramiko.OPEN_FAILED_CONNECT_FAILED
         self.forward_sockets[chanid] = connection
         return paramiko.OPEN_SUCCEEDED
 
     def forward(self, channel, destination):
-        def abort():
-            channel.close()
-            try:
-                destination.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        def send(target, data, stopped):
+            pending = memoryview(data)
+            while pending and not stopped():
+                try:
+                    sent = target.send(pending)
+                except socket.timeout:
+                    continue
+                if not sent:
+                    raise EOFError
+                pending = pending[sent:]
 
-        def copy(source, target):
+        def to_destination():
             try:
-                while self.transport.is_active() and not channel.closed:
+                while True:
                     try:
-                        data = source.recv(32768)
+                        data = channel.recv(32768)
                     except socket.timeout:
                         continue
                     if not data:
                         break
-                    pending = memoryview(data)
-                    while pending and self.transport.is_active() and not channel.closed:
-                        try:
-                            sent = target.send(pending)
-                        except socket.timeout:
-                            continue
-                        if not sent:
-                            abort()
-                            return
-                        pending = pending[sent:]
+                    send(destination, data, lambda: False)
+                destination.shutdown(socket.SHUT_WR)
             except (OSError, EOFError):
-                abort()
-            finally:
-                try:
-                    target.shutdown(socket.SHUT_WR)
-                except (OSError, EOFError):
-                    pass
+                pass
+
+        def to_channel():
+            def stopped():
+                return channel.closed or not self.transport.is_active()
+
+            try:
+                while not stopped():
+                    try:
+                        data = destination.recv(32768)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        channel.close()
+                        return
+                    if not data:
+                        break
+                    send(channel, data, stopped)
+                channel.shutdown_write()
+            except (OSError, EOFError):
+                pass
 
         destination.settimeout(0.5)
         channel.settimeout(0.5)
-        reader = threading.Thread(target=copy, args=(channel, destination), daemon=True)
+        reader = threading.Thread(target=to_destination, daemon=True)
         reader.start()
         try:
-            copy(destination, channel)
+            to_channel()
             reader.join()
         finally:
             destination.close()

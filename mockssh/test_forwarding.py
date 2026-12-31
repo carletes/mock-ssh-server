@@ -1,4 +1,5 @@
 import socket
+import sys
 import threading
 
 import paramiko
@@ -167,3 +168,69 @@ def test_forwarding_destination_half_close_keeps_client_input_open(server):
                             break
                         received.extend(data)
                     assert bytes(received) == b'input after EOF'
+
+
+@pytest.mark.parametrize('host', ['a' * 64 + '.example.com', 'a..b', 'bad\x00host'])
+def test_forwarding_invalid_host_preserves_connection(server, host):
+    with server.client(next(iter(server.users))) as client:
+        with pytest.raises(paramiko.ChannelException):
+            client.get_transport().open_channel('direct-tcpip', (host, 80), ('127.0.0.1', 1))
+        assert client.exec_command('echo ok')[1].read().strip() == b'ok'
+
+
+def test_forwarding_close_drains_received_upload(server):
+    payload = b'x' * 100000
+    for _ in range(20):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(10)
+            with server.client(next(iter(server.users))) as client:
+                channel = client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 1))
+                with listener.accept()[0] as destination:
+                    destination.settimeout(10)
+                    channel.sendall(payload)
+                    channel.close()
+                    received = b''.join(iter(lambda: destination.recv(65536), b''))
+            assert received == payload
+
+
+def test_forwarding_out_of_range_port_preserves_connection(server):
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        with server.client(next(iter(server.users))) as client:
+            with pytest.raises(paramiko.ChannelException) as error:
+                client.get_transport().open_channel('direct-tcpip', ('127.0.0.1', listener.getsockname()[1] + 65536), ('127.0.0.1', 1))
+            assert error.value.code == paramiko.OPEN_FAILED_CONNECT_FAILED
+            assert client.exec_command('echo ok')[1].read().strip() == b'ok'
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows TCP reset may discard the early response')
+def test_forwarding_early_response_survives_failed_upload(server):
+    for _ in range(10):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(10)
+            with server.client(next(iter(server.users))) as client:
+                channel = client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 1))
+                channel.settimeout(10)
+
+                def upload():
+                    try:
+                        channel.sendall(b'x' * 4000000)
+                    except (OSError, EOFError):
+                        pass
+
+                worker = threading.Thread(target=upload, daemon=True)
+                worker.start()
+                with listener.accept()[0] as destination:
+                    destination.settimeout(10)
+                    assert destination.recv(1) == b'x'
+                    destination.sendall(b'HTTP/1.1 413 Payload Too Large\r\n\r\n')
+                received = b''.join(iter(lambda: channel.recv(4096), b''))
+                assert received == b'HTTP/1.1 413 Payload Too Large\r\n\r\n'
+                channel.close()
+                worker.join(10)
+                assert not worker.is_alive()

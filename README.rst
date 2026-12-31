@@ -54,6 +54,32 @@ User configuration
 * Password-based: ``"username": {"type": "password", "password": "mypassword"}``
 
 
+TCP forwarding
+--------------
+
+Authenticated clients can open local TCP forwarding channels (``direct-tcpip``).
+For example, with a connected Paramiko client::
+
+    with client.get_transport().open_channel(
+        'direct-tcpip', ('127.0.0.1', target_port), ('127.0.0.1', 0)
+    ) as channel:
+        channel.sendall(b'request')
+        channel.shutdown_write()
+        chunks = []
+        while True:
+            chunk = channel.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        response = b''.join(chunks)
+
+Destinations are reached from the server host. Connection failures are returned
+as SSH channel-open failures. Remote forwarding (``tcpip-forward``) is unsupported.
+
+Connecting to a slow destination can delay other channels on the same SSH
+connection by up to five seconds. Open forwards can continue after the server
+context exits, until the client disconnects.
+
 Windows
 -------
 
@@ -69,19 +95,3 @@ Windows
 
 .. _paramiko: http://www.paramiko.org/
 .. _py.test:  https://docs.pytest.org/en/stable/
-
-TCP forwarding
---------------
-
-Authenticated clients can open local TCP forwarding channels (``direct-tcpip``).
-For example, with a connected Paramiko client::
-
-    with client.get_transport().open_channel(
-        'direct-tcpip', ('127.0.0.1', target_port), ('127.0.0.1', 0)
-    ) as channel:
-        channel.sendall(b'request')
-        channel.shutdown_write()
-        response = channel.recv(4096)
-
-Destinations are reached from the server host. Connection failures are returned
-as SSH channel-open failures. Remote forwarding (``tcpip-forward``) is unsupported.
