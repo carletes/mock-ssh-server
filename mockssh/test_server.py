@@ -17,6 +17,7 @@ from typing import List, Tuple
 
 import paramiko
 import pytest
+from paramiko.common import cMSG_CHANNEL_SUCCESS
 from pytest import raises
 
 import mockssh
@@ -382,6 +383,47 @@ def test_no_exit_status_on_closed_channel(server: Server, monkeypatch: MonkeyPat
         assert finished.wait(timeout=40)
     assert closed == [True]
     assert statuses == []
+
+
+def handle_client_at_once(self, channel):
+    command = self.command_queues[channel.chanid].get(block=True)
+    channel.sendall(command[-3:] + b"\n")
+    channel.send_exit_status(0)
+    channel.close()
+
+
+def exec_request_without_super(self, channel, command):
+    self.command_queues[channel.chanid].put(command)
+    return True
+
+
+@pytest.mark.parametrize("methods", [
+    {},
+    {"handle_client": handle_client_at_once},
+    {"check_channel_exec_request": exec_request_without_super},
+], ids=["default", "handle_client", "check_channel_exec_request"])
+def test_reply_comes_before_quick_command(server: Server, monkeypatch: MonkeyPatch,
+                                          methods: dict):
+    class SlowReply(Handler):
+        def __init__(self, *args):
+            super().__init__(*args)
+            send = self.transport._send_user_message
+
+            def send_slowly(message):
+                if message.asbytes()[:1] == cMSG_CHANNEL_SUCCESS:
+                    # Time for the command to finish
+                    time.sleep(0.5)
+                send(message)
+
+            monkeypatch.setattr(self.transport, "_send_user_message",
+                                send_slowly)
+
+    monkeypatch.setattr(server, "handler_cls",
+                        type("QuickHandler", (SlowReply,), methods))
+    with server.client("sample-user") as c:
+        _, stdout, _ = c.exec_command("echo abc", timeout=10)
+        assert stdout.read().split() == [b"abc"]
+        assert stdout.channel.recv_exit_status() == 0
 
 
 def test_ssh_failed_commands(server: Server):
