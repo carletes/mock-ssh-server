@@ -10,7 +10,7 @@ import time
 import paramiko
 import pytest
 from pytest import fixture, raises
-from paramiko.sftp import CMD_FSETSTAT, CMD_SETSTAT
+from paramiko.sftp import CMD_FSETSTAT, CMD_READ, CMD_SETSTAT, int64
 from paramiko.sftp_attr import SFTPAttributes
 from paramiko.sftp_client import SFTPClient
 
@@ -47,6 +47,70 @@ def test_open_keeps_trailing_ctrl_z(sftp_client: SFTPClient, tmp_dir: str, mode:
 
     with open(test_file, "rb") as f:
         assert f.read() == b"abc\x1a"
+
+
+@fixture
+def hello_file(tmp_dir: str) -> str:
+    test_file = os.path.join(tmp_dir, "hello")
+    with open(test_file, "wb") as f:
+        f.write(b"hello world")
+    return test_file
+
+
+@pytest.mark.parametrize("mode", ["r+", "a+"])
+def test_read_file_open_for_update(sftp_client: SFTPClient, hello_file: str, mode: str):
+    with sftp_client.open(hello_file, mode) as f:
+        f.seek(0)
+        assert f.read() == b"hello world"
+
+
+def test_mixed_reads_and_writes(sftp_client: SFTPClient, hello_file: str):
+    with sftp_client.open(hello_file, "r+") as f:
+        assert f.read(2) == b"he"
+        f.seek(6)
+        f.write(b"W")
+        assert f.read(2) == b"or"
+        f.seek(0)
+        f.write(b"J")
+        f.seek(0)
+        assert f.read() == b"Jello World"
+        f.truncate(5)
+        f.seek(0)
+        assert f.read() == b"Jello"
+        f.seek(7)
+        f.write(b"!")
+        f.seek(0)
+        assert f.read() == b"Jello\0\0!"
+
+
+def test_append_and_read(sftp_client: SFTPClient, hello_file: str):
+    with sftp_client.open(hello_file, "a+") as f:
+        f.seek(0)
+        assert f.read(3) == b"hel"
+        f.write(b"!")
+        # The position that Paramiko's own SFTPHandle would expect to be at
+        f.seek(4)
+        assert f.read(3) == b"o w"
+        f.write(b"?")
+        f.seek(0)
+        assert f.read() == b"hello world!?"
+    with open(hello_file, "rb") as local:
+        assert local.read() == b"hello world!?"
+
+
+def test_read_sees_later_changes(sftp_client: SFTPClient, hello_file: str):
+    with sftp_client.open(hello_file, "r") as f:
+        assert f.read(2) == b"he"
+        with open(hello_file, "r+b") as local:
+            local.write(b"HELLO")
+        assert f.read(3) == b"LLO"
+
+
+def test_read_write_only_file(sftp_client: SFTPClient, hello_file: str):
+    with sftp_client.open(hello_file, "a") as f:
+        with raises(IOError):
+            # The client itself refuses f.read()
+            sftp_client._request(CMD_READ, f.handle, int64(0), 5)  # type: ignore[attr-defined]
 
 
 windows_only = pytest.mark.skipif(sys.platform != "win32",
@@ -117,6 +181,26 @@ def test_listdir(sftp_client: SFTPClient, tmp_dir: str):
 
     with raises(IOError):
         sftp_client.listdir("/123_no_dir")
+
+
+def test_listdir_with_symlinks(symlinks, sftp_client: SFTPClient, tmp_dir: str):
+    os.mkdir(os.path.join(tmp_dir, "dir"))
+    os.symlink("dir", os.path.join(tmp_dir, "link"), target_is_directory=True)
+    os.symlink("nonexistent", os.path.join(tmp_dir, "broken"))
+
+    modes = {a.filename: a.st_mode or 0 for a in sftp_client.listdir_attr(tmp_dir)}
+
+    assert sorted(modes) == ["broken", "dir", "link"]
+    assert stat.S_ISDIR(modes["dir"])
+    assert stat.S_ISLNK(modes["link"])
+    assert stat.S_ISLNK(modes["broken"])
+
+
+def test_listdir_while_file_is_removed(sftp_client: SFTPClient, tmp_dir: str, monkeypatch):
+    open(os.path.join(tmp_dir, "foo"), "w").close()
+    listdir = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda path: listdir(path) + ["gone"])
+    assert sftp_client.listdir(tmp_dir) == ["foo"]
 
 
 def test_remove(sftp_client: SFTPClient, tmp_dir: str):
