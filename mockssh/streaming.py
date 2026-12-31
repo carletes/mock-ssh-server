@@ -75,6 +75,9 @@ class SelectorStdinStream:
 
 class StreamTransfer:
     BUFFER_SIZE = 1024
+    # How often to check for process exit while no stream is ready. Reaching
+    # EOF on the output streams does not imply that the process has exited.
+    POLL_INTERVAL = 0.01
 
     def __init__(self, ssh_channel, process):
         self.process = process
@@ -167,15 +170,19 @@ class StreamTransfer:
             raise error_queue[0]
 
     @staticmethod
-    def ready_streams(selector):
-        return (key.data for key, _ in selector.select(timeout=-1))
+    def ready_streams(selector, timeout):
+        return (key.data for key, _ in selector.select(timeout=timeout))
 
     def transfer(self, selector):
         while self.process.poll() is None:
-            for stream in self.ready_streams(selector):
+            if not selector.get_map():
+                # Every stream is finished, so only the exit is left.
+                self.process.wait()
+                return
+            for stream in self.ready_streams(selector, self.POLL_INTERVAL):
                 if not stream.transfer():
                     selector.unregister(stream.fd)
 
     def drain(self, selector):
-        for stream in self.ready_streams(selector):
+        for stream in self.ready_streams(selector, 0):
             stream.drain()
