@@ -113,6 +113,19 @@ def test_add_user(server: Server, user_key_path: str):
         assert codecs.decode(stdout.read().strip(), "utf8") == "42"
 
 
+def test_add_user_dss_unsupported(server: Server, user_key_path: str, monkeypatch: MonkeyPatch):
+    monkeypatch.delattr(paramiko, "DSSKey", raising=False)
+    with raises(NotImplementedError, match="DSS keys are not supported"):
+        server.add_user("dss-user", user_key_path, "ssh-dss")
+    assert "dss-user" not in server.users
+
+
+def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
+    monkeypatch.delattr(paramiko, "DSSKey", raising=False)
+    with raises(NotImplementedError, match="DSS keys are not supported"):
+        Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
+
+
 def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):
     class MyHandler(mockssh.server.Handler):
         def check_auth_password(self, username, password):

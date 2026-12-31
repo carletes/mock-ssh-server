@@ -107,6 +107,10 @@ class UserData:
                 private_key_path
             )
         elif key_type == "ssh-dss":
+            if not hasattr(paramiko, "DSSKey"):
+                raise NotImplementedError(
+                    "DSS keys are not supported in Paramiko as of version 4.0.0"
+                )
             public_key = paramiko.DSSKey.from_private_key_file(
                 private_key_path
             )
@@ -268,27 +272,12 @@ class Server(object):
 
 
     def add_user(self, uid: str, private_key_path: str, keytype: str="ssh-rsa") -> None:
-        if keytype == "ssh-rsa":
-            paramiko.RSAKey.from_private_key_file(private_key_path)
-        elif keytype == "ssh-dss":
-            try:
-                paramiko.DSSKey.from_private_key_file(private_key_path) # type: ignore[attr-defined]
-            except AttributeError as err:
-                raise NotImplementedError("DSS keys are not supported in Paramiko as of version 4.0.0") from err
-        elif keytype in paramiko.ECDSAKey.supported_key_format_identifiers():
-            paramiko.ECDSAKey.from_private_key_file(private_key_path)
-        elif keytype == "ssh-ed25519":
-            paramiko.Ed25519Key.from_private_key_file(private_key_path)
-        else:
-            raise Exception("Unable to handle key of type {}".format(keytype))
-        
+        user_data = UserData({
+            "type": "key",
+            "private_key_path": private_key_path,
+            "key_type": keytype,
+        })
         self._users_cached = None # invalidate cache
-        ud = {"type": "key",
-              "private_key_path": private_key_path,
-              "key_type": keytype 
-            }
-
-        user_data = UserData(ud)
         self._userdata[uid] = user_data
 
     def __enter__(self) -> "Server":
