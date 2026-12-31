@@ -4,6 +4,7 @@ import sys
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,3 +136,59 @@ def test_unterminated_output_before_stdin_eof(server, child_processes, tmp_path,
         assert output.read() == b'done'
         assert (stdout if stderr_output else stderr).read() == b''
         assert stdout.channel.recv_exit_status() == 0
+
+
+def _script_command(tmp_path, source):
+    script = tmp_path / 'command.py'
+    script.write_text(source)
+    # Without exec, killing the process on failure would only kill the shell
+    prefix = '' if sys.platform == 'win32' else 'exec '
+    return f'{prefix}"{sys.executable}" -u "{script}"'
+
+
+def test_output_larger_than_input(server, child_processes, tmp_path):
+    command = _script_command(
+        tmp_path,
+        'import sys\n'
+        'while True:\n'
+        '    data = sys.stdin.buffer.read(1024)\n'
+        '    if not data:\n'
+        '        break\n'
+        '    sys.stdout.buffer.write(data * 8)\n')
+    payload = bytes(range(256)) * 1024
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+
+        def send():
+            stdin.write(payload)
+            stdin.channel.shutdown_write()
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        expected = b''.join(payload[i:i + 1024] * 8
+                            for i in range(0, len(payload), 1024))
+        assert stdout.read() == expected
+        assert stderr.read() == b''
+        assert stdout.channel.recv_exit_status() == 0
+        sender.join(timeout=5)
+        assert not sender.is_alive()
+
+
+@pytest.mark.parametrize('close_stdin', [False, True])
+def test_exit_with_pending_input(server, child_processes, tmp_path, close_stdin):
+    command = _script_command(
+        tmp_path,
+        'import os, sys, time\n'
+        + ('os.close(0)\n' if close_stdin else '') +
+        'os.write(1, b"ready")\n'
+        'time.sleep(0.5)\n'
+        'os.write(1, b"done")\n'
+        'os._exit(3)\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        assert stdout.read(5) == b'ready'
+        # More than a pipe holds, and no EOF, so input is still pending at exit
+        stdin.write(b'x' * 1024 * 1024)
+        assert stdout.read() == b'done'
+        assert stderr.read() == b''
+        assert stdout.channel.recv_exit_status() == 3
