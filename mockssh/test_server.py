@@ -113,6 +113,26 @@ def test_add_user(server: Server, user_key_path: str):
         assert codecs.decode(stdout.read().strip(), "utf8") == "42"
 
 
+def test_key_type_is_optional(user_key_path: str):
+    # mypy checks this call too: key_type must stay optional in the types.
+    with Server({"user": {"type": "key", "private_key_path": user_key_path}}) as s:
+        with s.client("user") as c:
+            assert isinstance(c, paramiko.SSHClient)
+
+
+def test_add_user_dss_unsupported(server: Server, user_key_path: str, monkeypatch: MonkeyPatch):
+    monkeypatch.delattr(paramiko, "DSSKey", raising=False)
+    with raises(NotImplementedError, match="DSS keys are not supported"):
+        server.add_user("dss-user", user_key_path, "ssh-dss")
+    assert "dss-user" not in server.users
+
+
+def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
+    monkeypatch.delattr(paramiko, "DSSKey", raising=False)
+    with raises(NotImplementedError, match="DSS keys are not supported"):
+        Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
+
+
 def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):
     class MyHandler(mockssh.server.Handler):
         def check_auth_password(self, username, password):
@@ -122,5 +142,7 @@ def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):
     monkeypatch.setattr(server, 'handler_cls', MyHandler)
     with paramiko.SSHClient() as client:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # Only the custom handler accepts this login.
+        client.connect(server.host, server.port, "foo", "bar")
         with raises(paramiko.ssh_exception.AuthenticationException):
             client.connect(server.host, server.port, "fooooo", "barrrr")
