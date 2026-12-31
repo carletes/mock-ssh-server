@@ -644,3 +644,58 @@ def test_line_is_sent_in_one_piece(server, monkeypatch, tmp_path):
         _, stdout, _ = client.exec_command(command, timeout=10)
         assert len(stdout.read()) == size
     assert [n for n in sent if n] == [size]
+
+
+@pytest.fixture
+def pipe():
+    if sys.platform == 'win32':
+        pytest.skip('tests the POSIX path')
+    read_end, write_end = os.pipe()
+    with os.fdopen(read_end, 'rb') as reader:
+        with os.fdopen(write_end, 'wb', buffering=0) as writer:
+            yield reader, writer
+
+
+def test_line_written_in_parts(pipe):
+    reader, writer = pipe
+    writer.write(b'first')
+
+    def finish():
+        time.sleep(0.05)
+        writer.write(b' second')
+        writer.write(b'\n')
+
+    thread = threading.Thread(target=finish)
+    thread.start()
+    assert streaming_module.read_output(reader, 100, 10) == b'first second\n'
+    thread.join()
+
+
+def test_unfinished_line_is_not_held_back(pipe):
+    reader, writer = pipe
+    stop = threading.Event()
+
+    def dots():
+        # Never a newline, and never a pause as long as the wait
+        while not stop.wait(0.01):
+            writer.write(b'.')
+
+    writer.write(b'.')
+    thread = threading.Thread(target=dots)
+    thread.start()
+    try:
+        start = time.monotonic()
+        data = streaming_module.read_output(reader, 100000, 0.2)
+        assert time.monotonic() - start < 2
+        assert data == b'.' * len(data)
+    finally:
+        stop.set()
+        thread.join()
+
+
+def test_end_of_unfinished_line(pipe):
+    reader, writer = pipe
+    writer.write(b'last')
+    writer.close()
+    assert streaming_module.read_output(reader, 100, 10) == b'last'
+    assert streaming_module.read_output(reader, 100, 10) == b''
