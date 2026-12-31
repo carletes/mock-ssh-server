@@ -134,6 +134,11 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def chattr(self, path, attrs):
+        # Windows has no os.chown. Check first, so that a request which also
+        # sets the mode is not partly applied.
+        if attrs.st_uid is not None and not hasattr(os, "chown"):
+            return paramiko.SFTP_OP_UNSUPPORTED
+
         if attrs.st_mode is not None:
             try:
                 os.chmod(path, attrs.st_mode)
