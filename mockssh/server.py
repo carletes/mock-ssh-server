@@ -172,7 +172,10 @@ class Handler(paramiko.ServerInterface):
                     # Ended by a signal (POSIX only). Report it as shells do:
                     # Paramiko clients ignore "exit-signal" messages.
                     status = 128 - status
-                channel.send_exit_status(status)
+                # On a closed channel it breaks the protocol, and clients may
+                # drop the connection.
+                if not channel.closed:
+                    channel.send_exit_status(status)
         except Exception:
             self.log.error("Error handling client (channel: %s)", channel,
                            exc_info=True)
