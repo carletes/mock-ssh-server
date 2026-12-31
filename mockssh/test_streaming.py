@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -192,3 +193,31 @@ def test_exit_with_pending_input(server, child_processes, tmp_path, close_stdin)
         assert stdout.read() == b'done'
         assert stderr.read() == b''
         assert stdout.channel.recv_exit_status() == 3
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires a POSIX shell')
+@pytest.mark.parametrize('redirect, stdin_state', [
+    ('', 'open'),
+    ('', 'eof'),
+    ('', 'pending'),
+    ('exec >&- 2>&-; ', 'open'),
+    ('exec >&- 2>&-; ', 'eof'),
+    ('exec <&- >&- 2>&-; ', 'pending'),
+])
+def test_idle_command_does_not_use_cpu(server, child_processes, redirect,
+                                       stdin_state):
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(
+            redirect + 'sleep 1; exit 7', timeout=10)
+        if stdin_state == 'eof':
+            stdin.channel.shutdown_write()
+        elif stdin_state == 'pending':
+            # More than a pipe holds, so some of it stays unwritten
+            stdin.write(b'x' * 1024 * 1024)
+        cpu_start = time.process_time()
+        # Unlike recv_exit_status(), this cannot hang the test run
+        assert stdout.channel.status_event.wait(timeout=10)
+        cpu_used = time.process_time() - cpu_start
+        assert stdout.channel.recv_exit_status() == 7
+        # A busy loop uses about a second, waiting only a few milliseconds
+        assert cpu_used < 0.5
