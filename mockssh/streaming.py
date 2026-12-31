@@ -1,8 +1,11 @@
 import os
+import select
 import socket
 import sys
 import threading
 import selectors
+
+import paramiko
 
 
 class Stream:
@@ -26,51 +29,53 @@ class Stream:
                 return
 
 
-class SelectorStdinStream:
-    """Copies SSH input to the command's stdin without ever blocking on it.
+def copy_input(channel, write, close, buffer_size):
+    """Pass SSH input to write() until EOF or until the channel is closed.
 
-    Waits either for input or, while some of it is still unwritten, for room
-    in the stdin pipe, so the caller stays free to read the command's output.
+    Once write() returns False the rest is read and discarded. Otherwise a
+    client that sends all its input before reading any output could wait
+    forever for room in the SSH window.
+    """
+    writing = True
+    try:
+        while True:
+            data = channel.recv(buffer_size)
+            if not data:
+                return
+            if writing and not write(data):
+                writing = False
+                close()
+    except (OSError, EOFError, paramiko.SSHException):
+        pass  # The client disconnected
+    finally:
+        close()
+
+
+class PipeWriter:
+    """Writes to a command's stdin, giving up when `stop` is set.
+
+    A plain blocking write could wait forever if the command exits while
+    a background process it started still holds the pipe open.
     """
 
-    def __init__(self, selector, channel, stdin, buffer_size):
-        self.selector = selector
-        self.channel = channel
+    def __init__(self, stdin, stop, poll_interval):
         self.stdin = stdin
-        self.buffer_size = buffer_size
-        self.pending = b""
+        self.stop = stop
+        self.poll_ms = poll_interval * 1000
         os.set_blocking(stdin.fileno(), False)
-        self.watch(channel, selectors.EVENT_READ)
+        self.poller = select.poll()
+        self.poller.register(stdin.fileno(), select.POLLOUT)
 
-    def watch(self, fd, event):
-        self.fd = fd
-        self.selector.register(fd, event, data=self)
-
-    def transfer(self):
-        if not self.pending:
-            self.pending = self.channel.recv(self.buffer_size)
-            if not self.pending:
-                self.stdin.close()
+    def write(self, data):
+        """Write all of data. Return False if the command won't read it."""
+        while data and not self.stop.is_set():
+            try:
+                data = data[os.write(self.stdin.fileno(), data):]
+            except BlockingIOError:
+                self.poller.poll(self.poll_ms)
+            except OSError:
                 return False
-            self.selector.unregister(self.channel)
-            self.watch(self.stdin, selectors.EVENT_WRITE)
-            return True
-
-        try:
-            written = os.write(self.stdin.fileno(), self.pending)
-        except BlockingIOError:
-            return True
-        except BrokenPipeError:
-            # The command stopped reading, but may still be running.
-            return False
-        self.pending = self.pending[written:]
-        if not self.pending:
-            self.selector.unregister(self.stdin)
-            self.watch(self.channel, selectors.EVENT_READ)
-        return True
-
-    def drain(self):
-        """Discard leftover input: the command has exited."""
+        return not data
 
 
 class StreamTransfer:
@@ -103,14 +108,40 @@ class StreamTransfer:
             self._run_with_selectors()
 
     def _run_with_selectors(self):
-        with selectors.DefaultSelector() as selector:
-            SelectorStdinStream(selector, self.streams[0].fd,
-                                self.process.stdin, self.BUFFER_SIZE)
-            for stream in self.streams[1:]:
-                selector.register(stream.fd, selectors.EVENT_READ, data=stream)
+        # Input has its own thread, because this one may be blocked sending
+        # output to a client that is itself still sending input. The channel
+        # must stay out of the selector: its fileno() creates a pipe that
+        # Paramiko can write to after closing it if another thread is reading.
+        channel = self.streams[0].fd
+        stdin = self.process.stdin
+        stop = threading.Event()
+        try:
+            writer = PipeWriter(stdin, stop, self.POLL_INTERVAL)
+            # Ends at EOF, or when the channel is closed after the command
+            # exits.
+            threading.Thread(target=copy_input,
+                             args=(channel, writer.write, stdin.close,
+                                   self.BUFFER_SIZE),
+                             daemon=True).start()
+            # The thread now owns stdin, so Popen must not close it as well.
+            self.process.stdin = None
 
-            self.transfer(selector)
-            self.drain(selector)
+            with selectors.DefaultSelector() as selector:
+                for stream in self.streams[1:]:
+                    selector.register(stream.fd, selectors.EVENT_READ,
+                                      data=stream)
+
+                self.transfer(selector)
+                stop.set()
+                self.drain(selector)
+        except Exception:
+            # Popen waits for the command, which may be waiting for EOF. This
+            # makes the thread close stdin. If the thread never started, Popen
+            # still has stdin and closes it.
+            channel.close()
+            raise
+        finally:
+            stop.set()
 
     def _run_with_threads(self):
         error_queue = []

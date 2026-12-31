@@ -1,3 +1,4 @@
+import errno
 import random
 import string
 import sys
@@ -11,8 +12,13 @@ from types import SimpleNamespace
 
 import pytest
 import mockssh.server as server_module
+import mockssh.streaming as streaming_module
 
 from mockssh.server import Server
+
+# An exception that escapes a server thread must fail the test
+pytestmark = pytest.mark.filterwarnings(
+    'error::pytest.PytestUnhandledThreadExceptionWarning')
 
 
 def first_user(server: Server) -> str:
@@ -141,6 +147,21 @@ def test_unterminated_output_before_stdin_eof(server, child_processes, tmp_path,
         assert stdout.channel.recv_exit_status() == 0
 
 
+def wait_for_child(child_processes, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not child_processes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert child_processes, 'the server did not start the command'
+    return child_processes[0]
+
+
+def assert_threads_end(allowed, timeout=3):
+    deadline = time.monotonic() + timeout
+    while set(threading.enumerate()) - allowed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not set(threading.enumerate()) - allowed
+
+
 def _script_command(tmp_path, source):
     script = tmp_path / 'command.py'
     script.write_text(source)
@@ -223,3 +244,114 @@ def test_idle_command_does_not_use_cpu(server, child_processes, redirect,
         assert stdout.channel.recv_exit_status() == 7
         # A busy loop uses about a second, waiting only a few milliseconds
         assert cpu_used < 0.5
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='tests the POSIX path')
+@pytest.mark.parametrize('output_delay, input_delay', [(0, 0), (1, 0), (0, 0.5)])
+def test_large_input_and_output_after_stdin_closed(server, child_processes,
+                                                   tmp_path, output_delay,
+                                                   input_delay):
+    # More than the default SSH window in both directions
+    size = 5 * 1024 * 1024
+    command = _script_command(
+        tmp_path,
+        'import os, sys, time\n'
+        'os.close(0)\n'
+        'os.write(1, b"ready")\n'
+        f'time.sleep({output_delay})\n'
+        f'sys.stdout.buffer.write(b"y" * {size})\n'
+        'sys.stdout.buffer.flush()\n'
+        'os._exit(3)\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        assert stdout.read(5) == b'ready'
+        time.sleep(input_delay)
+        # Nothing reads the output until all the input is sent
+        stdin.write(b'x' * size)
+        assert stdout.read() == b'y' * size
+        assert stderr.read() == b''
+        assert stdout.channel.recv_exit_status() == 3
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires a POSIX shell')
+def test_exit_during_input_keeps_connection(server, child_processes):
+    def send(channel):
+        try:
+            while True:
+                channel.sendall(b'x' * 50)
+        except OSError:
+            pass  # The channel is closed when the command exits
+
+    with server.client(first_user(server)) as client:
+        for _ in range(40):
+            stdin, stdout, stderr = client.exec_command(
+                'exec <&-; sleep 0.02; echo done; exit 7', timeout=10)
+            sender = threading.Thread(target=send, args=(stdin.channel,),
+                                      daemon=True)
+            sender.start()
+            assert stdout.read() == b'done\n'
+            assert stdout.channel.status_event.wait(timeout=10)
+            assert stdout.channel.recv_exit_status() == 7
+            sender.join(timeout=10)
+            assert not sender.is_alive()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires a POSIX shell')
+def test_background_process_keeps_stdin_open(server, child_processes):
+    threads = set(threading.enumerate())
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(
+            'exec 3<&0; sleep 5 <&3 >&- 2>&- & sleep 0.3; echo done; exit 7',
+            timeout=3)
+        # More than a pipe holds, so writing it blocks
+        stdin.write(b'x' * 1024 * 1024)
+        assert stdout.read() == b'done\n'
+        assert stdout.channel.status_event.wait(timeout=3)
+        assert stdout.channel.recv_exit_status() == 7
+    assert_threads_end(threads)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires a POSIX shell')
+def test_disconnect_after_stdin_closed_does_not_use_cpu(server, child_processes):
+    threads = set(threading.enumerate())
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(
+            'exec <&- >&- 2>&-; sleep 1', timeout=10)
+        stdin.write(b'x' * 1024 * 1024)
+        # The client could otherwise disconnect before the command starts
+        child = wait_for_child(child_processes)
+    cpu_start = time.process_time()
+    child.wait(timeout=10)
+    assert time.process_time() - cpu_start < 0.5
+    assert_threads_end(threads)
+
+
+class UnstartableThread:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+def raise_too_many_files(*args, **kwargs):
+    raise OSError(errno.EMFILE, 'Too many open files')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='tests the POSIX path')
+@pytest.mark.parametrize('name, replacement', [
+    ('PipeWriter', raise_too_many_files),
+    ('threading', SimpleNamespace(Event=threading.Event,
+                                  Thread=UnstartableThread)),
+    ('selectors', SimpleNamespace(DefaultSelector=raise_too_many_files)),
+], ids=['writer', 'thread', 'selector'])
+def test_server_error_ends_command_waiting_for_input(
+        server, child_processes, monkeypatch, name, replacement):
+    monkeypatch.setattr(streaming_module, name, replacement)
+    threads = set(threading.enumerate())
+    with server.client(first_user(server)) as client:
+        # Keep stdin open: only the server can end the command
+        stdin, stdout, stderr = client.exec_command('cat', timeout=5)
+        assert stdout.read() == b''
+        assert wait_for_child(child_processes).wait(timeout=5) == 0
+    assert_threads_end(threads)
