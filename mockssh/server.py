@@ -245,6 +245,9 @@ class Server(object):
 
     def __init__(self, users: Dict[str, str | PasswordCredential | KeyCredential]) -> None:
         self._socket: socket.socket | None = None
+        # Held to accept a client and to close the socket. Otherwise accept()
+        # could use a descriptor that already belongs to another server.
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._userdata = {}
         self._users_cached = None
@@ -289,6 +292,8 @@ class Server(object):
         self._socket = s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind((self.host, 0))
         s.listen(5)
+        # accept() must not wait while it holds the lock
+        s.setblocking(False)
         self._thread = t = threading.Thread(target=self._run)
         t.daemon = True
         t.start()
@@ -296,12 +301,15 @@ class Server(object):
 
     def _run(self):
         sock = self._socket
-        selector = selectors.DefaultSelector()
         try:
-            selector.register(sock, selectors.EVENT_READ)
+            selector = selectors.DefaultSelector()
+            try:
+                selector.register(sock, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                # The server was stopped right after it was started
+                selector.close()
+                raise
         except (OSError, ValueError):
-            # The server was stopped right after it was started
-            selector.close()
             return
         while self._socket is sock and sock.fileno() > 0:
             self.log.debug("Waiting for incoming connections ...")
@@ -311,16 +319,21 @@ class Server(object):
                 break
             if events:
                 try:
-                    conn, addr = sock.accept()
-                except (ConnectionAbortedError, ConnectionResetError):
-                    # The client is already gone: FreeBSD reports the first
-                    # one, also once __exit__() has shut the socket down, and
-                    # Windows can report the second.
+                    with self._lock:
+                        if self._socket is not sock:
+                            break
+                        conn, addr = sock.accept()
+                except (BlockingIOError, ConnectionAbortedError,
+                        ConnectionResetError):
+                    # The client is already gone. Which error this gives
+                    # depends on the system.
                     continue
                 except OSError as ex:
                     if ex.errno in (errno.EBADF, errno.EINVAL, 10038, 10022):
                         break
                     raise
+                # Windows and the BSDs copy the non-blocking mode
+                conn.settimeout(socket.getdefaulttimeout())
                 self.log.debug("... got connection %s from %s", conn, addr)
                 handler = self.handler_cls(self, (conn, addr))
                 t = threading.Thread(target=handler.run)
@@ -330,12 +343,16 @@ class Server(object):
             selector.close()
         except (OSError, ValueError):
             pass
+        # Still open if the server was started again without being stopped
+        sock.close()
 
     def __exit__(self, *exc_info) -> None:
-        sock = self._socket
-        self._socket = None
         self._thread = None
-        if sock is not None:
+        with self._lock:
+            sock = self._socket
+            self._socket = None
+            if sock is None:
+                return
             try:
                 # Ends the select() of the server thread on Linux, where
                 # close() alone does not.

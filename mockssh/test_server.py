@@ -1,10 +1,13 @@
 import codecs
+import errno
 import platform
 import selectors
 import socket
 import sys
 import threading
+import time
 from queue import Queue
+from types import SimpleNamespace
 from typing import Tuple
 
 import paramiko
@@ -136,7 +139,8 @@ def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
         Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
 
 
-@pytest.mark.parametrize("error", [ConnectionAbortedError, ConnectionResetError])
+@pytest.mark.parametrize("error", [
+    BlockingIOError, ConnectionAbortedError, ConnectionResetError])
 def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch,
                                    error: type[OSError]):
     aborted: list[bool] = []
@@ -182,6 +186,71 @@ def test_stop_closes_port(user_key_path: str):
         server.client("user").close()
     with raises(OSError):
         socket.create_connection(address, timeout=5).close()
+
+
+def test_stop_waits_for_accept(user_key_path: str, monkeypatch: MonkeyPatch):
+    accepting = threading.Event()
+    stopped = threading.Event()
+    still_open: list[bool] = []
+
+    class SlowAccept(socket.socket):
+        def accept(self):
+            accepting.set()
+            stopped.wait(timeout=0.5)
+            still_open.append(self.fileno() != -1)
+            return super().accept()
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", SlowAccept)
+        server = Server({"user": user_key_path}).__enter__()
+    monkeypatch.setattr(server, "handler_cls", lambda server, client_conn:
+                        SimpleNamespace(run=client_conn[0].close))
+    with socket.create_connection((server.host, server.port), timeout=5):
+        assert accepting.wait(timeout=5)
+        server.__exit__()
+        stopped.set()
+    # Once closed, its descriptor could already belong to another server
+    assert still_open == [True]
+
+
+def test_accepted_socket_is_blocking(server: Server, monkeypatch: MonkeyPatch):
+    received: Queue[bytes | OSError] = Queue()
+
+    class RawHandler:
+        def __init__(self, server, client_conn):
+            self.conn, _ = client_conn
+
+        def run(self):
+            with self.conn:
+                try:
+                    received.put(self.conn.recv(1))
+                except OSError as e:
+                    received.put(e)
+
+    monkeypatch.setattr(server, "handler_cls", RawHandler)
+    with socket.create_connection((server.host, server.port), timeout=5) as c:
+        # Without waiting for data, recv() would already have failed
+        time.sleep(0.3)
+        c.sendall(b"x")
+        assert received.get(timeout=5) == b"x"
+
+
+def test_start_twice_closes_first_socket(user_key_path: str):
+    server = Server({"user": user_key_path}).__enter__()
+    first, thread = server._socket, server._thread
+    assert first is not None and thread is not None
+    with server:
+        thread.join(timeout=5)
+        assert first.fileno() == -1
+        server.client("user").close()
+
+
+def test_selector_error_does_not_escape(user_key_path: str, monkeypatch: MonkeyPatch):
+    def too_many_files():
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(selectors, "DefaultSelector", too_many_files)
+    Server({"user": user_key_path})._run()
 
 
 def test_stop_before_thread_runs(user_key_path: str, monkeypatch: MonkeyPatch):
