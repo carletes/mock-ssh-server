@@ -1,4 +1,5 @@
 import random
+import selectors
 import string
 import sys
 import os
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import mockssh.server as server_module
+import mockssh.streaming as streaming_module
 
 from mockssh.server import Server
 
@@ -221,3 +223,73 @@ def test_idle_command_does_not_use_cpu(server, child_processes, redirect,
         assert stdout.channel.recv_exit_status() == 7
         # A busy loop uses about a second, waiting only a few milliseconds
         assert cpu_used < 0.5
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='tests the POSIX path')
+@pytest.mark.parametrize('output_delay', [0, 1])
+def test_large_input_and_output_after_stdin_closed(server, child_processes,
+                                                   tmp_path, output_delay):
+    # More than the default SSH window in both directions
+    size = 5 * 1024 * 1024
+    command = _script_command(
+        tmp_path,
+        'import os, sys, time\n'
+        'os.close(0)\n'
+        'os.write(1, b"ready")\n'
+        f'time.sleep({output_delay})\n'
+        f'sys.stdout.buffer.write(b"y" * {size})\n'
+        'sys.stdout.buffer.flush()\n'
+        'os._exit(3)\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        assert stdout.read(5) == b'ready'
+        # Nothing reads the output until all the input is sent
+        stdin.write(b'x' * size)
+        assert stdout.read() == b'y' * size
+        assert stderr.read() == b''
+        assert stdout.channel.recv_exit_status() == 3
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='tests the POSIX path')
+def test_registering_closed_stdin_fails(server, child_processes, tmp_path,
+                                        monkeypatch):
+    class Selector(selectors.DefaultSelector):
+        """Refuses a pipe without a reader, like kqueue on FreeBSD."""
+
+        def register(self, fileobj, events, data=None):
+            if events & selectors.EVENT_WRITE:
+                raise BrokenPipeError
+            return super().register(fileobj, events, data)
+
+    command = _script_command(
+        tmp_path,
+        'import os, time\n'
+        'os.close(0)\n'
+        'os.write(1, b"ready")\n'
+        'time.sleep(0.5)\n'
+        'os.write(1, b"done")\n'
+        'os._exit(3)\n')
+    monkeypatch.setattr(streaming_module.selectors, 'DefaultSelector', Selector)
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        assert stdout.read(5) == b'ready'
+        stdin.write(b'input')
+        assert stdout.read() == b'done'
+        assert stderr.read() == b''
+        assert stdout.channel.recv_exit_status() == 3
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires a POSIX shell')
+def test_disconnect_after_stdin_closed_does_not_use_cpu(server, child_processes):
+    threads = set(threading.enumerate())
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(
+            'exec <&- >&- 2>&-; sleep 1', timeout=10)
+        stdin.write(b'x' * 1024 * 1024)
+    cpu_start = time.process_time()
+    child_processes[0].wait(timeout=10)
+    assert time.process_time() - cpu_start < 0.5
+    deadline = time.monotonic() + 5
+    while set(threading.enumerate()) - threads and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not set(threading.enumerate()) - threads

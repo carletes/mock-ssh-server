@@ -53,7 +53,11 @@ class SelectorStdinStream:
                 self.stdin.close()
                 return False
             self.selector.unregister(self.channel)
-            self.watch(self.stdin, selectors.EVENT_WRITE)
+            try:
+                self.watch(self.stdin, selectors.EVENT_WRITE)
+            except BrokenPipeError:
+                # kqueue on FreeBSD refuses a pipe that has no reader.
+                self.discard_input()
             return True
 
         try:
@@ -61,13 +65,27 @@ class SelectorStdinStream:
         except BlockingIOError:
             return True
         except BrokenPipeError:
-            # The command stopped reading, but may still be running.
+            self.discard_input()
             return False
         self.pending = self.pending[written:]
         if not self.pending:
             self.selector.unregister(self.stdin)
             self.watch(self.channel, selectors.EVENT_READ)
         return True
+
+    def discard_input(self):
+        """Keep reading SSH input after the command closed its stdin.
+
+        Otherwise a client that sends all its input before reading any output
+        could wait forever. This needs its own thread because the caller may
+        be blocked sending output to that client. The thread ends at EOF or
+        when the channel is closed, which happens once the command has exited.
+        """
+        def discard():
+            while self.channel.recv(self.buffer_size):
+                pass
+
+        threading.Thread(target=discard, daemon=True).start()
 
     def drain(self):
         """Discard leftover input: the command has exited."""
