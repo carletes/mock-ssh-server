@@ -59,6 +59,9 @@ class InputPipe:
 
     def __init__(self, stdin):
         self.stdin = stdin
+        # Popen.communicate() needs these for text pipes
+        self.encoding = getattr(stdin, "encoding", None)
+        self.errors = getattr(stdin, "errors", None)
         self.stop = threading.Event()
         # Held to write and to close. Otherwise a write could use a descriptor
         # that already belongs to another file.
@@ -72,7 +75,7 @@ class InputPipe:
     def encode(self, data):
         """Return data as bytes, as a handler may use text pipes."""
         if isinstance(data, str):
-            return data.encode(getattr(self.stdin, "encoding", None) or "utf-8")
+            return data.encode(self.encoding or "utf-8", self.errors or "strict")
         return data
 
     @property
