@@ -13,12 +13,12 @@ As a `py.test`_ fixture::
 
     import os
 
-    from pytest import yield_fixture
+    from pytest import fixture
 
     import mockssh
 
 
-    @yield_fixture()
+    @fixture()
     def server():
         users = {
             "sample-user": "/path/to/user-private-key",
