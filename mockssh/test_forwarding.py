@@ -271,3 +271,90 @@ def test_forwarding_disconnected_stalled_upload_stops_handler(server):
                 assert finished.wait(10)
                 worker.join(5)
                 assert not worker.is_alive()
+
+
+@pytest.mark.parametrize('close_transport', [False, True], ids=['channel-close', 'connection-close'])
+def test_forwarding_reader_resumes_after_pre_disconnect_stall(server, close_transport):
+    import time
+    from mockssh.server import Handler
+
+    class SmallSendBufferHandler(Handler):
+        def forward(self, channel, destination):
+            destination.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            super().forward(channel, destination)
+
+    server.handler_cls = SmallSendBufferHandler
+    payload = b'x' * 1900000
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        with server.client(next(iter(server.users))) as client:
+            channel = client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 1))
+            with listener.accept()[0] as destination:
+                destination.settimeout(15)
+                channel.sendall(payload)
+                time.sleep(6)
+                if close_transport:
+                    client.close()
+                else:
+                    channel.close()
+                time.sleep(1)
+                received = bytearray()
+                while True:
+                    data = destination.recv(65536)
+                    if not data:
+                        break
+                    received.extend(data)
+                assert bytes(received) == payload
+
+
+def test_forwarding_drain_clock_excludes_connected_stall(monkeypatch):
+    from types import SimpleNamespace
+    import mockssh.server as implementation
+    now = [0.0]
+    received = bytearray()
+
+    class Channel:
+        calls = 0
+
+        @property
+        def closed(self):
+            return now[0] >= 6
+
+        def settimeout(self, timeout):
+            pass
+
+        def recv(self, size):
+            self.calls += 1
+            return b'buffered upload' if self.calls == 1 else b''
+
+        def shutdown_write(self):
+            pass
+
+    class Destination:
+        def settimeout(self, timeout):
+            pass
+
+        def send(self, data):
+            if now[0] < 7:
+                now[0] += 0.5
+                raise socket.timeout()
+            received.extend(data)
+            return len(data)
+
+        def recv(self, size):
+            return b''
+
+        def shutdown(self, how):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(implementation.time, 'monotonic', lambda: now[0])
+    handler = implementation.Handler.__new__(implementation.Handler)
+    handler.transport = SimpleNamespace(is_active=lambda: True)
+    handler.forward(Channel(), Destination())
+    assert bytes(received) == b'buffered upload'

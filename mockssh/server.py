@@ -325,12 +325,16 @@ class Handler(paramiko.ServerInterface):
 
     def forward(self, channel, destination):
         def send(target, data, stopped, drain=False):
-            last_progress = time.monotonic()
+            last_progress = None
             pending = memoryview(data)
             while pending and not stopped():
-                if (drain and (channel.closed or not self.transport.is_active())
-                        and time.monotonic() - last_progress >= 5):
-                    raise EOFError
+                if drain:
+                    if not (channel.closed or not self.transport.is_active()):
+                        last_progress = None
+                    elif last_progress is None:
+                        last_progress = time.monotonic()
+                    elif time.monotonic() - last_progress >= 5:
+                        raise EOFError
                 try:
                     sent = target.send(pending)
                 except socket.timeout:
@@ -338,7 +342,8 @@ class Handler(paramiko.ServerInterface):
                 if not sent:
                     raise EOFError
                 pending = pending[sent:]
-                last_progress = time.monotonic()
+                if last_progress is not None:
+                    last_progress = time.monotonic()
 
         def to_destination():
             try:
