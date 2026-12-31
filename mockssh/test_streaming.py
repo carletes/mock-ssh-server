@@ -720,6 +720,22 @@ def test_input_written_before_run(server, monkeypatch):
         assert stdout.read() == b'before between after'
 
 
+def test_ready_streams_without_timeout(server, monkeypatch):
+    if sys.platform == 'win32':
+        pytest.skip('tests the POSIX path')
+
+    class Old(StreamTransfer):
+        @staticmethod
+        def ready_streams(selector):
+            return [key.data for key, _ in selector.select(timeout=-1)]
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Old))
+    with server.client(first_user(server)) as client:
+        _, stdout, _ = client.exec_command('echo hi; exit 3', timeout=10)
+        assert stdout.read() == b'hi\n'
+        assert stdout.channel.recv_exit_status() == 3
+
+
 def test_run_of_0_9_1(server, monkeypatch):
     if sys.platform == 'win32':
         pytest.skip('0.9.1 did not support Windows')

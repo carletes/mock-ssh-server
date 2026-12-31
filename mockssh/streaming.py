@@ -324,7 +324,9 @@ class StreamTransfer:
                 # Every stream is finished, so only the exit is left.
                 self.process.wait()
                 return
-            for stream in self.ready_streams(selector, self.POLL_INTERVAL):
+            # Waits here, as ready_streams() of a subclass may take no timeout
+            selector.select(self.POLL_INTERVAL)
+            for stream in self.ready_streams(selector):
                 if not stream.transfer():
                     selector.unregister(stream.fd)
 
