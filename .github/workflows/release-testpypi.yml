@@ -2,7 +2,7 @@ name: Upload Python Package to TestPyPI
 
 on:
   release:
-    types: [prereleased]
+    types: [published]
 
 permissions:
   contents: read
@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     name: Build distribution
+    if: github.event.release.prerelease
     runs-on: ubuntu-24.04
 
     steps:

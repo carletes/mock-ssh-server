@@ -32,6 +32,26 @@ jobs:
             echo "::error::Release tag '$RELEASE_TAG' does not match package version '$package_version' in pyproject.toml. Create the release with a tag that matches the version in pyproject.toml (an optional leading 'v' is allowed)."
             exit 1
           fi
+          python3 - <<'PY'
+          import os
+          import sys
+
+          from packaging.version import InvalidVersion, Version
+
+          tag = os.environ["RELEASE_TAG"].removeprefix("v")
+          try:
+              version = Version(tag)
+          except InvalidVersion:
+              print(f"::error::Release tag '{tag}' is not a valid version.")
+              sys.exit(1)
+          if version.is_prerelease:
+              print(
+                  f"::error::Release tag '{tag}' is a pre-release or development "
+                  "version, so it must not be published to PyPI. Publish it as a "
+                  "pre-release instead, or use a final version."
+              )
+              sys.exit(1)
+          PY
           echo "Release tag '$RELEASE_TAG' matches package version '$package_version'."
       - name: Build a binary wheel and a source tarball
         run: python3 -m build
