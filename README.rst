@@ -71,8 +71,8 @@ Releasing
 ---------
 
 Maintainers publish by creating a GitHub release with a tag. A full
-release goes to PyPI, one marked as a pre-release to TestPyPI. For a
-pre-release, set the version in ``pyproject.toml`` first (for example
+release goes to PyPI, one marked as a pre-release to TestPyPI. Set the
+version in ``pyproject.toml`` first (for a pre-release, for example
 ``0.10.0rc1``).
 
 
