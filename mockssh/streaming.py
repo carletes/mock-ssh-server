@@ -3,7 +3,6 @@ import os
 import select
 import sys
 import threading
-import time
 import selectors
 
 import paramiko
@@ -28,29 +27,6 @@ class Stream:
         while True:
             if not self.transfer():
                 return
-
-
-def read_output(pipe, size, line_wait):
-    """Read what is there, and wait up to line_wait seconds for the line's end.
-
-    Clients written for 0.9.1 may expect a whole line from one recv(), but a
-    command may write it in several parts, for example the newline by itself.
-    """
-    data = pipe.read1(size)
-    if sys.platform == "win32":
-        return data  # Pipes have no poll()
-    deadline = time.monotonic() + line_wait
-    while data and not data.endswith(b"\n") and len(data) < size:
-        wait = deadline - time.monotonic()
-        poller = select.poll()
-        poller.register(pipe, select.POLLIN)
-        if wait <= 0 or not poller.poll(wait * 1000):
-            break
-        more = pipe.read1(size - len(data))
-        if not more:
-            break
-        data += more
-    return data
 
 
 def copy_input(stream, close):
@@ -171,8 +147,6 @@ class StreamTransfer:
     BUFFER_SIZE = 1024
     # Large enough to pass on most lines in one piece
     OUTPUT_BUFFER_SIZE = 32768
-    # How long unfinished lines, such as prompts, may be held back
-    LINE_WAIT = 0.01
     # How often to check for process exit while no stream is ready. Reaching
     # EOF on the output streams does not imply that the process has exited.
     POLL_INTERVAL = 0.01
@@ -194,9 +168,7 @@ class StreamTransfer:
     def process_to_ssh(process_stream, write_func):
         if hasattr(process_stream, "read1"):
             def read():
-                return read_output(process_stream,
-                                   StreamTransfer.OUTPUT_BUFFER_SIZE,
-                                   StreamTransfer.LINE_WAIT)
+                return process_stream.read1(StreamTransfer.OUTPUT_BUFFER_SIZE)
         else:
             # A handler may start the command with unbuffered or text pipes
             read = process_stream.readline
