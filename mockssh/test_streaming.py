@@ -603,6 +603,23 @@ def test_no_write_after_close(pipe):
     writer.close()
 
 
+def test_close_during_write(pipe, monkeypatch):
+    # close() gives up while a write takes long. The write then closes it.
+    reader, stdin = pipe
+    writer = streaming_module.PipeWriter(stdin, 0.01)
+    os_write = os.write
+
+    def slow_write(fd, data):
+        if fd == writer.fileno():
+            writer.close()
+        return os_write(fd, data)
+
+    monkeypatch.setattr(os, 'write', slow_write)
+    writer.write(b'x')
+    assert stdin.closed
+    assert reader.read() == b'x'
+
+
 def test_stream_with_flush():
     source, written, flushed = [b'a', b'b', b''], [], []
     stream = Stream(None, lambda: source.pop(0), written.append,

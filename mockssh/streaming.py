@@ -126,10 +126,10 @@ class PipeWriter(InputPipe):
                 except OSError:
                     break
             self.poller.poll(self.poll_ms)
-        else:
-            return True
-        self.close()
-        return False
+        if data or self.stop.is_set():
+            # Also if close() gave up waiting for this
+            self.close()
+        return not data
 
 
 class BlockingPipeWriter(InputPipe):
