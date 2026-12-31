@@ -807,7 +807,7 @@ def test_output_without_descriptor():
     assert written == [b'text']
 
 
-def test_input_after_write_error(server, monkeypatch):
+def test_input_after_write_error(server, monkeypatch, tmp_path):
     # More than the SSH window, and nothing reads the output until it is sent
     size = 5 * 1024 * 1024
 
@@ -820,11 +820,18 @@ def test_input_after_write_error(server, monkeypatch):
                           process_stream.flush)
 
     monkeypatch.setattr(server, 'handler_cls', own_handler(Broken))
+    command = _script_command(
+        tmp_path,
+        'import sys, time\n'
+        'print(len(sys.stdin.buffer.read()))\n'
+        'sys.stdout.flush()\n'
+        'time.sleep(3)\n')
     with server.client(first_user(server)) as client:
-        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin, stdout, _ = client.exec_command(command, timeout=10)
+        # Fails if the rest isn't read before the command ends
         stdin.write(b'x' * size)
         # The command got EOF
-        assert stdout.read() == b''
+        assert int(stdout.read()) == 0
         assert stdout.channel.recv_exit_status() == 0
 
 
