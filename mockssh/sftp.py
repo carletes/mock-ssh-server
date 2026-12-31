@@ -71,7 +71,9 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def open(self, path, flags, attr):
-        fd = os.open(path, flags)
+        # Without O_BINARY, Windows removes a trailing Ctrl-Z from files opened
+        # for reading and writing.
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
         self.log.debug("open(%s): fd: %d", path, fd)
         if flags & (os.O_WRONLY | os.O_RDWR):
             mode = "w"
@@ -132,6 +134,11 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def chattr(self, path, attrs):
+        # Windows has no os.chown. Check first, so that a request which also
+        # sets the mode is not partly applied.
+        if attrs.st_uid is not None and not hasattr(os, "chown"):
+            return paramiko.SFTP_OP_UNSUPPORTED
+
         if attrs.st_mode is not None:
             try:
                 os.chmod(path, attrs.st_mode)

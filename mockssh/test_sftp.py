@@ -4,6 +4,8 @@ import sys
 
 import pytest
 from pytest import fixture, raises
+from paramiko.sftp import CMD_SETSTAT
+from paramiko.sftp_attr import SFTPAttributes
 from paramiko.sftp_client import SFTPClient
 
 
@@ -25,6 +27,20 @@ def test_get(sftp_client: SFTPClient, tmp_dir: str):
     target_fname = os.path.join(tmp_dir, "foo")
     sftp_client.get(__file__, target_fname)
     assert files_equal(target_fname, __file__)
+
+
+@pytest.mark.parametrize("mode", ["r", "r+", "a", "a+"])
+def test_open_keeps_trailing_ctrl_z(sftp_client: SFTPClient, tmp_dir: str, mode: str):
+    # In text mode, Windows removes a trailing Ctrl-Z when it opens a file for
+    # reading and writing.
+    test_file = os.path.join(tmp_dir, "foo")
+    with open(test_file, "wb") as f:
+        f.write(b"abc\x1a")
+
+    sftp_client.open(test_file, mode).close()
+
+    with open(test_file, "rb") as f:
+        assert f.read() == b"abc\x1a"
 
 
 @pytest.mark.skipif(sys.platform == "win32",
@@ -102,11 +118,41 @@ def test_chmod(sftp_client: SFTPClient, tmp_dir: str):
         assert st.st_mode & check_bits == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                     reason="Windows has no os.chown")
 def test_chown(sftp_client: SFTPClient, tmp_dir: str):
     test_file = os.path.join(tmp_dir, "foo")
     open(test_file, "w").write("X")
-    if sys.platform != "win32":
-        sftp_client.chown(test_file, os.getuid(), os.getgid())
+    sftp_client.chown(test_file, os.getuid(), os.getgid())
+
+
+@fixture
+def no_os_chown(monkeypatch):
+    # Already missing on Windows; removed elsewhere to get the same behaviour.
+    monkeypatch.delattr(os, "chown", raising=False)
+
+
+def test_chown_unsupported(no_os_chown, sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    open(test_file, "w").close()
+
+    with raises(IOError, match="Operation unsupported"):
+        sftp_client.chown(test_file, 0, 0)
+
+
+def test_chown_unsupported_keeps_mode(no_os_chown, sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    open(test_file, "w").close()
+    mode_before = os.stat(test_file).st_mode
+
+    attrs = SFTPAttributes()
+    attrs.st_mode = 0o444
+    attrs.st_uid = attrs.st_gid = 0
+    # SFTPClient has no public method that sends the mode and owner together.
+    with raises(IOError):
+        sftp_client._request(CMD_SETSTAT, test_file, attrs)
+
+    assert os.stat(test_file).st_mode == mode_before
 
 
 def test_handle_stat(sftp_client: SFTPClient, tmp_dir: str):
