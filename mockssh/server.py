@@ -245,6 +245,9 @@ class Server(object):
 
     def __init__(self, users: Dict[str, str | PasswordCredential | KeyCredential]) -> None:
         self._socket: socket.socket | None = None
+        # Held to accept a client and to close the socket. Otherwise accept()
+        # could use a descriptor that already belongs to another server.
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._userdata = {}
         self._users_cached = None
@@ -289,17 +292,25 @@ class Server(object):
         self._socket = s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind((self.host, 0))
         s.listen(5)
-        self._thread = t = threading.Thread(target=self._run)
+        # accept() must not wait while it holds the lock
+        s.setblocking(False)
+        self._thread = t = threading.Thread(target=self._run, args=(s,))
         t.daemon = True
         t.start()
         return self
 
-    def _run(self):
-        sock = self._socket
+    def _run(self, sock):
         try:
             selector = selectors.DefaultSelector()
-            selector.register(sock, selectors.EVENT_READ)
+            try:
+                selector.register(sock, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                # The server was stopped right after it was started
+                selector.close()
+                raise
         except (OSError, ValueError):
+            if self._socket is sock:
+                self.log.error("Unable to accept clients", exc_info=True)
             return
         while self._socket is sock and sock.fileno() > 0:
             self.log.debug("Waiting for incoming connections ...")
@@ -309,15 +320,21 @@ class Server(object):
                 break
             if events:
                 try:
-                    conn, addr = sock.accept()
-                except ConnectionAbortedError:
-                    # FreeBSD reports this when the client is already gone, and
-                    # also once __exit__() has shut the socket down.
+                    with self._lock:
+                        if self._socket is not sock:
+                            break
+                        conn, addr = sock.accept()
+                except (BlockingIOError, ConnectionAbortedError,
+                        ConnectionResetError):
+                    # The client is already gone. Which error this gives
+                    # depends on the system.
                     continue
                 except OSError as ex:
                     if ex.errno in (errno.EBADF, errno.EINVAL, 10038, 10022):
                         break
                     raise
+                # Windows and the BSDs copy the non-blocking mode
+                conn.settimeout(socket.getdefaulttimeout())
                 self.log.debug("... got connection %s from %s", conn, addr)
                 handler = self.handler_cls(self, (conn, addr))
                 t = threading.Thread(target=handler.run)
@@ -327,19 +344,26 @@ class Server(object):
             selector.close()
         except (OSError, ValueError):
             pass
-        # On FreeBSD shutdown() fails for a listening socket, and __exit__()
-        # then skips close().
-        sock.close()
+        # Still open if the server was started again without being stopped.
+        # With the lock, __exit__() can't be about to shut this socket down.
+        with self._lock:
+            sock.close()
 
     def __exit__(self, *exc_info) -> None:
-        if self._socket is not None:
-            try:
-                self._socket.shutdown(socket.SHUT_RDWR)
-                self._socket.close()
-            except Exception:
-                pass
-        self._socket = None
         self._thread = None
+        with self._lock:
+            sock = self._socket
+            self._socket = None
+            if sock is None:
+                return
+            try:
+                # Ends the select() of the server thread on Linux, where
+                # close() alone does not.
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # Windows and the BSDs can't shut down a listening socket
+                pass
+            sock.close()
 
     def client(self, uid):
         ud = self._userdata[uid]

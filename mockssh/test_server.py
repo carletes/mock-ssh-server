@@ -1,10 +1,14 @@
 import codecs
+import errno
 import platform
+import selectors
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from typing import Tuple
 
 import paramiko
@@ -166,16 +170,19 @@ def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
         Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
 
 
-def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch):
+@pytest.mark.parametrize("error", [
+    BlockingIOError, ConnectionAbortedError, ConnectionResetError])
+def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch,
+                                   error: type[OSError]):
     aborted: list[bool] = []
 
     class AbortedOnce(socket.socket):
-        """Fails the first accept(), like the BSDs if the client is gone."""
+        """Fails the first accept(), as if the client is already gone."""
 
         def accept(self):
             if not aborted:
                 aborted.append(True)
-                raise ConnectionAbortedError
+                raise error
             return super().accept()
 
     with monkeypatch.context() as m:
@@ -199,7 +206,142 @@ def test_stop_ends_thread_without_error(user_key_path: str, monkeypatch: MonkeyP
         server.client("user").close()
     thread.join(timeout=5)
     assert not thread.is_alive()
-    assert not errors
+    # Other threads may fail because the client left
+    assert not [e for e in errors if e.thread is thread]
+
+
+def test_stop_closes_port(user_key_path: str):
+    with Server({"user": user_key_path}) as server:
+        address = (server.host, server.port)
+        # The server thread now waits for the next client
+        server.client("user").close()
+    with raises(OSError):
+        socket.create_connection(address, timeout=5).close()
+
+
+def test_stop_waits_for_accept(user_key_path: str, monkeypatch: MonkeyPatch):
+    accepting = threading.Event()
+    stopped = threading.Event()
+    still_open: list[bool] = []
+
+    class SlowAccept(socket.socket):
+        def accept(self):
+            accepting.set()
+            stopped.wait(timeout=0.5)
+            still_open.append(self.fileno() != -1)
+            return super().accept()
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", SlowAccept)
+        server = Server({"user": user_key_path}).__enter__()
+    monkeypatch.setattr(server, "handler_cls", lambda server, client_conn:
+                        SimpleNamespace(run=client_conn[0].close))
+    with socket.create_connection((server.host, server.port), timeout=5):
+        assert accepting.wait(timeout=5)
+        server.__exit__()
+        stopped.set()
+    # Once closed, its descriptor could already belong to another server
+    assert still_open == [True]
+
+
+def test_thread_does_not_close_socket_during_stop(user_key_path: str,
+                                                  monkeypatch: MonkeyPatch):
+    still_open: list[bool] = []
+
+    class SlowShutdown(socket.socket):
+        def shutdown(self, how):
+            # Time for the server thread to notice the stop
+            thread.join(timeout=0.5)
+            still_open.append(self.fileno() != -1)
+            super().shutdown(how)
+
+    class ImpatientSelector(selectors.SelectSelector):
+        def select(self, timeout=None):
+            return super().select(timeout=0.01)
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", SlowShutdown)
+        server = Server({"user": user_key_path})
+        m.setattr(selectors, "DefaultSelector", ImpatientSelector)
+        server.__enter__()
+        thread = server._thread
+        assert thread is not None
+        server.client("user").close()
+    server.__exit__()
+    # Once closed, its descriptor could already belong to another server
+    assert still_open == [True]
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_accepted_socket_is_blocking(server: Server, monkeypatch: MonkeyPatch):
+    received: Queue[bytes | OSError] = Queue()
+
+    class RawHandler:
+        def __init__(self, server, client_conn):
+            self.conn, _ = client_conn
+
+        def run(self):
+            with self.conn:
+                try:
+                    received.put(self.conn.recv(1))
+                except OSError as e:
+                    received.put(e)
+
+    monkeypatch.setattr(server, "handler_cls", RawHandler)
+    with socket.create_connection((server.host, server.port), timeout=5) as c:
+        # Without waiting for data, recv() would already have failed
+        time.sleep(0.3)
+        c.sendall(b"x")
+        assert received.get(timeout=5) == b"x"
+
+
+def test_start_twice_closes_first_socket(user_key_path: str, monkeypatch: MonkeyPatch):
+    server = Server({"user": user_key_path})
+    run, second_started = server._run, threading.Event()
+
+    def run_late(sock):
+        second_started.wait(timeout=5)
+        run(sock)
+
+    monkeypatch.setattr(server, "_run", run_late)
+    server.__enter__()
+    first, thread = server._socket, server._thread
+    assert first is not None and thread is not None
+    with server:
+        second_started.set()
+        thread.join(timeout=5)
+        assert first.fileno() == -1
+        server.client("user").close()
+
+
+def test_selector_error_is_logged(user_key_path: str, monkeypatch: MonkeyPatch,
+                                  caplog: pytest.LogCaptureFixture):
+    def too_many_files():
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(selectors, "DefaultSelector", too_many_files)
+    server = Server({"user": user_key_path})
+    with socket.socket() as sock:
+        server._socket = sock
+        server._run(sock)
+    assert "Too many open files" in caplog.text
+
+
+def test_stop_before_thread_runs(user_key_path: str, monkeypatch: MonkeyPatch):
+    created = []
+
+    def create_selector():
+        created.append(selectors.SelectSelector())
+        return created[-1]
+
+    monkeypatch.setattr(selectors, "DefaultSelector", create_selector)
+    # As in a thread that only starts to run after __exit__()
+    sock = socket.socket()
+    sock.close()
+    Server({"user": user_key_path})._run(sock)
+    # A closed selector has no map
+    assert [selector.get_map() for selector in created] == [None]
 
 
 def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):
