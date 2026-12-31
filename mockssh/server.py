@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from queue import Queue
 
 import paramiko
@@ -220,6 +221,9 @@ class _CommandQueue(Queue):
 
 
 class Handler(paramiko.ServerInterface):
+    forward_sockets = None
+    _forward_lock = None
+    _forwarding_closed = False
     log = logging.getLogger(__name__)
 
     def __init__(self, server, client_conn):
@@ -251,17 +255,45 @@ class Handler(paramiko.ServerInterface):
             **handlers, MSG_CHANNEL_REQUEST: handle_and_reply}
 
     def run(self):
-        self.transport.start_server(server=self)
-        while True:
-            channel = self.transport.accept()
-            if channel is None:
-                break
-            # For subclasses with their own check_channel_request() and
-            # handle_client()
-            self.command_queues.setdefault(channel.get_id(), _CommandQueue())
-            t = threading.Thread(target=self.handle_client, args=(channel,))
-            t.daemon = True
-            t.start()
+        if self._forward_lock is None:
+            self._forward_lock = threading.Lock()
+        try:
+            self.transport.start_server(server=self)
+            while True:
+                channel = self.transport.accept()
+                if channel is None:
+                    break
+                # For subclasses with their own check_channel_request() and
+                # handle_client()
+                self.command_queues.setdefault(channel.get_id(), _CommandQueue())
+                with self._forward_lock:
+                    destination = (self.forward_sockets or {}).pop(channel.get_id(), None)
+                target = self.handle_client if destination is None else self.handle_forward
+                args = (channel,) if destination is None else (channel, destination)
+                try:
+                    t = threading.Thread(target=target, args=args)
+                    t.daemon = True
+                    t.start()
+                except Exception:
+                    try:
+                        if destination is not None:
+                            destination.close()
+                    finally:
+                        with contextlib.suppress(EOFError):
+                            channel.close()
+                    raise
+        finally:
+            try:
+                self.transport.close()
+            finally:
+                with self._forward_lock:
+                    self._forwarding_closed = True
+                    pending = list((self.forward_sockets or {}).values())
+                    if self.forward_sockets is not None:
+                        self.forward_sockets.clear()
+                for connection in pending:
+                    with contextlib.suppress(OSError):
+                        connection.close()
 
     def handle_client(self, channel):
         try:
@@ -300,6 +332,102 @@ class Handler(paramiko.ServerInterface):
                 channel.close()
             except EOFError:
                 self.log.debug("Tried to close already closed channel")
+
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        if self._forward_lock is None:
+            self._forward_lock = threading.Lock()
+        try:
+            if not 0 <= destination[1] <= 65535:
+                return paramiko.OPEN_FAILED_CONNECT_FAILED
+            connection = socket.create_connection(destination, timeout=5)
+        except (OSError, ValueError, OverflowError):
+            return paramiko.OPEN_FAILED_CONNECT_FAILED
+        with self._forward_lock:
+            if self._forwarding_closed:
+                connection.close()
+                return paramiko.OPEN_FAILED_CONNECT_FAILED
+            if self.forward_sockets is None:
+                self.forward_sockets = {}
+            self.forward_sockets[chanid] = connection
+        return paramiko.OPEN_SUCCEEDED
+
+    def handle_forward(self, channel, destination):
+        try:
+            self.forward(channel, destination)
+        except Exception:
+            self.log.error("Error forwarding channel %s", channel, exc_info=True)
+        finally:
+            try:
+                destination.close()
+            finally:
+                with contextlib.suppress(EOFError):
+                    channel.close()
+
+    def forward(self, channel, destination):
+        def send(target, data, stopped, drain=False):
+            last_progress = None
+            pending = memoryview(data)
+            while pending and not stopped():
+                if drain:
+                    if not (channel.closed or not self.transport.is_active()):
+                        last_progress = None
+                    elif last_progress is None:
+                        last_progress = time.monotonic()
+                    elif time.monotonic() - last_progress >= 5:
+                        raise EOFError
+                try:
+                    sent = target.send(pending)
+                except socket.timeout:
+                    continue
+                if not sent:
+                    raise EOFError
+                pending = pending[sent:]
+                if last_progress is not None:
+                    last_progress = time.monotonic()
+
+        def to_destination():
+            try:
+                while True:
+                    try:
+                        data = channel.recv(32768)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    send(destination, data, lambda: False, drain=True)
+                destination.shutdown(socket.SHUT_WR)
+            except (OSError, EOFError):
+                pass
+
+        def to_channel():
+            def stopped():
+                return channel.closed or not self.transport.is_active()
+
+            try:
+                while not stopped():
+                    try:
+                        data = destination.recv(32768)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        channel.close()
+                        return
+                    if not data:
+                        break
+                    send(channel, data, stopped)
+                channel.shutdown_write()
+            except (OSError, EOFError):
+                pass
+
+        destination.settimeout(0.5)
+        channel.settimeout(0.5)
+        reader = threading.Thread(target=to_destination, daemon=True)
+        reader.start()
+        try:
+            to_channel()
+            reader.join()
+        finally:
+            destination.close()
 
     def check_auth_password(self, username, password):
         try:

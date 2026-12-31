@@ -500,9 +500,15 @@ def own_handler(transfer=StreamTransfer, finish=lambda process: None, **options)
                 transfer(channel, process).run()
                 process.wait()
                 finish(process)
-                channel.send_exit_status(process.returncode)
+                try:
+                    channel.send_exit_status(process.returncode)
+                except EOFError:
+                    pass
             finally:
-                channel.close()
+                try:
+                    channel.close()
+                except EOFError:
+                    pass
 
     return OwnHandler
 
@@ -910,3 +916,33 @@ def test_text_input(server, monkeypatch):
         stdin.write('hi\n')
         stdin.channel.shutdown_write()
         assert stdout.read().split() == [b'hi']
+
+
+@pytest.mark.parametrize('stage', ['exit-status', 'close'])
+@pytest.mark.parametrize('exception', [EOFError, RuntimeError])
+def test_own_handler_teardown_after_disconnect(monkeypatch, stage, exception):
+    process = SimpleNamespace(wait=lambda: 0, returncode=0)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: process)
+    closed = []
+
+    def status(value):
+        if stage == 'exit-status':
+            raise exception('transport unavailable')
+
+    def close():
+        closed.append(True)
+        if stage == 'close':
+            raise exception('transport unavailable')
+
+    channel = SimpleNamespace(chanid=0, send_exit_status=status, close=close)
+    handler_type = own_handler(
+        transfer=lambda *args: SimpleNamespace(run=lambda: None))
+    handler = handler_type.__new__(handler_type)
+    handler.command_queues = {
+        0: SimpleNamespace(get=lambda **kwargs: b'echo ok')}
+    if exception is EOFError:
+        handler.handle_client(channel)
+    else:
+        with pytest.raises(RuntimeError):
+            handler.handle_client(channel)
+    assert closed == [True]
