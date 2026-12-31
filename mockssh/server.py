@@ -291,7 +291,8 @@ class Server(object):
     def __enter__(self) -> "Server":
         self._socket = s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind((self.host, 0))
-        s.listen(5)
+        # FreeBSD resets connections that do not fit in the queue
+        s.listen(128)
         # accept() must not wait while it holds the lock
         s.setblocking(False)
         self._thread = t = threading.Thread(target=self._run, args=(s,))
