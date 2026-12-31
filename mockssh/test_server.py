@@ -245,6 +245,25 @@ def test_popen_without_context_manager(server: Server, monkeypatch: MonkeyPatch)
     processes[0].stderr.close()
 
 
+def test_subclass_with_own_lock(user_key_path: str):
+    class LockedServer(Server):
+        def __init__(self, users):
+            super().__init__(users)
+            self._lock = threading.Lock()
+
+        def stop(self):
+            with self._lock:
+                self.__exit__()
+
+    server = LockedServer({"user": user_key_path})
+    server.__enter__()
+    server.client("user").close()
+    stopper = threading.Thread(target=server.stop, daemon=True)
+    stopper.start()
+    stopper.join(timeout=10)
+    assert not stopper.is_alive()
+
+
 def test_copy_keeps_slots(user_key_path: str):
     class SlotServer(Server):
         __slots__ = ("name",)

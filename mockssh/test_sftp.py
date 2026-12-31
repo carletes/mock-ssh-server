@@ -236,6 +236,20 @@ def test_handle_with_own_files(server, hello_file: str, monkeypatch, result):
         assert local.read() == b"hello world"
 
 
+def test_handle_without_files(server, hello_file: str, monkeypatch):
+    def open_file(path, flags):
+        return mockssh.sftp.SFTPHandle(None, flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        sftp = client.open_sftp()
+        with sftp.open("any", "r") as f:
+            with raises(IOError, match="Operation unsupported"):
+                f.read(1)
+        with sftp.open("any", "w") as f:
+            with raises(IOError, match="Operation unsupported"):
+                f.write(b"x")
+
+
 def test_handle_subclass_with_own_flags(server, hello_file: str, monkeypatch):
     class OwnFlags(mockssh.sftp.SFTPHandle):
         def __init__(self, file_obj, flags):

@@ -321,7 +321,8 @@ class Server(object):
         self._socket: socket.socket | None = None
         # Held to accept a client and to close the socket. Otherwise accept()
         # could use a descriptor that already belongs to another server.
-        self._lock = _Lock()
+        # The long name leaves "_lock" to subclasses.
+        self._mockssh_socket_lock = _Lock()
         self._thread: threading.Thread | None = None
         self._userdata = {}
         for uid, credential in users.items():
@@ -383,7 +384,7 @@ class Server(object):
                 break
             if events:
                 try:
-                    with self._lock:
+                    with self._mockssh_socket_lock:
                         if self._socket is not sock:
                             break
                         conn, addr = sock.accept()
@@ -409,12 +410,12 @@ class Server(object):
             pass
         # Still open if the server was started again without being stopped.
         # With the lock, __exit__() can't be about to shut this socket down.
-        with self._lock:
+        with self._mockssh_socket_lock:
             sock.close()
 
     def __exit__(self, *exc_info) -> None:
         self._thread = None
-        with self._lock:
+        with self._mockssh_socket_lock:
             sock = self._socket
             self._socket = None
             if sock is None:
