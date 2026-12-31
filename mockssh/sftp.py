@@ -88,7 +88,10 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
         if sys.platform == "win32" and path.startswith(("/", "\\")):
             # Since Python 3.13 this path is not absolute for os.path.isabs(),
             # and Paramiko would make it a network path by adding a slash.
-            return os.path.normpath(path).replace("\\", "/")
+            local = local_path(path)
+            normalized = os.path.normpath(local).replace("\\", "/")
+            # Keep the OpenSSH form of a drive path
+            return normalized if local == path else "/" + normalized
         return super(SFTPServerInterface, self).canonicalize(path)
 
     @returns_sftp_error

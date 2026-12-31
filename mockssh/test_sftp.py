@@ -264,10 +264,21 @@ def test_chdir_to_root(sftp_client: SFTPClient):
 
 
 @windows_only
-def test_normalize_drive_path(sftp_client: SFTPClient):
-    assert sftp_client.normalize("C:\\foo\\..\\bar") == "C:/bar"
-    assert sftp_client.normalize("C:/foo/../bar") == "C:/bar"
-    assert sftp_client.normalize("/C:/foo/../bar") == "/C:/bar"
+@pytest.mark.parametrize("path, expected", [
+    ("C:\\foo\\..\\bar", "C:/bar"),
+    ("C:/foo/../bar", "C:/bar"),
+    ("C:/foo/../../bar", "C:/bar"),
+    ("C:/..", "C:/"),
+    ("/C:/foo/../bar", "/C:/bar"),
+    # ".." must not leave the drive
+    ("/C:/foo/../../bar", "/C:/bar"),
+    ("/C:/..", "/C:/"),
+    ("/C:/", "/C:/"),
+    ("/C:", "/C:/"),
+])
+def test_normalize_drive_path(sftp_client: SFTPClient, path: str, expected: str):
+    assert sftp_client.normalize(path) == expected
+    assert sftp_client.normalize(expected) == expected
 
 
 @windows_only
