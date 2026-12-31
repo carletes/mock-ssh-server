@@ -221,8 +221,10 @@ class Handler(paramiko.ServerInterface):
 
     def handle_client(self, channel):
         try:
+            # The channel may be a wrapper of a subclass, which only has what
+            # 0.9.1 needed: no get_id() and no "closed"
             command = self.command_queues.setdefault(
-                channel.get_id(), Queue()).get(block=True)
+                channel.chanid, Queue()).get(block=True)
             self.log.debug("Executing %s", command)
             # Elsewhere a command need not be valid UTF-8
             if sys.platform == "win32" and isinstance(command, bytes):
@@ -244,7 +246,7 @@ class Handler(paramiko.ServerInterface):
                     status = 128 - status
                 # On a closed channel it breaks the protocol, and clients may
                 # drop the connection.
-                if not channel.closed:
+                if not getattr(channel, "closed", False):
                     channel.send_exit_status(status)
         except Exception:
             self.log.error("Error handling client (channel: %s)", channel,
@@ -368,7 +370,19 @@ class Server(object):
         t.start()
         return self
 
-    def _run(self, sock):
+    def _run(self, sock=None):
+        passed_in = sock is not None
+        if sock is None:
+            # From an __enter__() copied from 0.9.1, for example to choose the
+            # port. Its socket blocks, but accept() must not wait here.
+            with self._mockssh_socket_lock:
+                sock = self._socket
+                if sock is None:
+                    return  # Stopped already
+                try:
+                    sock.setblocking(False)
+                except OSError:
+                    return  # Closed by a copied __exit__()
         try:
             selector = selectors.DefaultSelector()
             try:
@@ -416,7 +430,10 @@ class Server(object):
         # Still open if the server was started again without being stopped.
         # With the lock, __exit__() can't be about to shut this socket down.
         with self._mockssh_socket_lock:
-            sock.close()
+            # After a quick restart, a copied __enter__() can be about to bind
+            # the socket that this thread has taken from self._socket.
+            if passed_in or self._socket is not sock:
+                sock.close()
 
     def __exit__(self, *exc_info) -> None:
         self._thread = None

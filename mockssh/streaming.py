@@ -63,6 +63,10 @@ class InputPipe:
         # Held to write and to close. Otherwise a write could use a descriptor
         # that already belongs to another file.
         self.writing = threading.Lock()
+        if stdin.closed:
+            # By a handler, to give the command an empty input
+            self.stop.set()
+            return
         try:
             # What a handler has written before
             stdin.flush()
@@ -107,6 +111,8 @@ class PipeWriter(InputPipe):
     def __init__(self, stdin, poll_interval):
         super().__init__(stdin)
         self.poll_ms = poll_interval * 1000
+        if self.closed:
+            return
         os.set_blocking(stdin.fileno(), False)
         self.poller = select.poll()
         self.poller.register(stdin.fileno(), select.POLLOUT)

@@ -779,6 +779,24 @@ def test_input_written_before_run(server, monkeypatch):
         assert stdout.read() == b'before between after'
 
 
+def test_input_closed_before_run(server, monkeypatch):
+    # An empty input. What the client sends is discarded.
+    class Empty(StreamTransfer):
+        def __init__(self, ssh_channel, process):
+            process.stdin.close()
+            super().__init__(ssh_channel, process)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Empty))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        try:
+            stdin.write('ignored')
+        except OSError:
+            pass  # The command has ended already
+        assert stdout.read() == b''
+        assert stdout.channel.recv_exit_status() == 0
+
+
 def test_ready_streams_without_timeout(server, monkeypatch):
     if sys.platform == 'win32':
         pytest.skip('tests the POSIX path')
