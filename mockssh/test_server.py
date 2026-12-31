@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 import time
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from typing import Tuple
@@ -47,6 +48,29 @@ def test_ssh_exec_command(server: Server):
                     platform.node())
 
 
+def test_exec_quoted_non_ascii_path(server: Server, tmp_path: Path):
+    script = tmp_path / "dir with spaces" / "h\u00e9llo \u65e5\u672c.py"
+    script.parent.mkdir()
+    # ascii() keeps the output independent of the code page
+    script.write_text("import sys; print(ascii(sys.argv[1:]))")
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, stderr = c.exec_command(
+            f'"{sys.executable}" "{script}" "two words" \u00e9', timeout=30)
+        assert stdout.read().decode("ascii").strip() == ascii(["two words", "\u00e9"])
+        assert stderr.read() == b""
+        assert stdout.channel.recv_exit_status() == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="exit codes have 32 bits only on Windows")
+@pytest.mark.parametrize("code, status", [(-1, 0xFFFFFFFF), (0xC0000005, 0xC0000005)])
+def test_large_exit_code(server: Server, code: int, status: int):
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command(f"exit {code}", timeout=30)
+        assert stdout.read() == b""
+        assert stdout.channel.recv_exit_status() == status
+
+
 def test_ssh_failed_commands(server: Server):
     is_windows = sys.platform == "win32"
 
@@ -74,7 +98,7 @@ def test_concurrent_connections(server: Server):
         except Exception as e:
             results.put(("error", thread_id, str(e)))
 
-    for i in range(5):
+    for i in range(10):
         t = threading.Thread(target=connect_and_execute, args=(i,))
         t.daemon = True
         t.start()
@@ -85,11 +109,11 @@ def test_concurrent_connections(server: Server):
         if t.is_alive():
             raise RuntimeError(f"Thread {i} timed out")
 
-    assert results.qsize() == 5
+    assert results.qsize() == 10
 
     errors = []
     outputs = []
-    for _ in range(5):
+    for _ in range(10):
         status, thread_id, msg = results.get()
         if status == "error":
             errors.append(f"Thread {thread_id}: {msg}")
@@ -101,6 +125,13 @@ def test_concurrent_connections(server: Server):
 
     for thread_id, output in outputs:
         assert output == "hello"
+
+
+def test_start_and_stop_many_servers(user_key_path: str):
+    for i in range(20):
+        with Server({"user": user_key_path}) as s, s.client("user") as c:
+            _, stdout, _ = c.exec_command(f"echo {i}", timeout=30)
+            assert int(stdout.read()) == i
 
 
 def test_invalid_user(server: Server):
