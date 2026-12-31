@@ -436,7 +436,7 @@ def test_forwarding_socket_owned_before_delayed_thread_start(monkeypatch):
         def start(self):
             started.append(self)
 
-    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=DelayedThread, RLock=threading.RLock))
+    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=DelayedThread, RLock=threading.RLock, Lock=threading.Lock))
     handler.forward = lambda channel, connection: pytest.fail('must replace before late execution')
     try:
         handler.run()
@@ -472,7 +472,7 @@ def test_forwarding_thread_failure_releases_socket(monkeypatch, stage):
         def start(self):
             raise RuntimeError('thread unavailable')
 
-    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=FailedThread, RLock=threading.RLock))
+    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=FailedThread, RLock=threading.RLock, Lock=threading.Lock))
     try:
         with pytest.raises(RuntimeError, match='thread unavailable'):
             handler.run()
@@ -480,3 +480,54 @@ def test_forwarding_thread_failure_releases_socket(monkeypatch, stage):
         assert closed == [True]
     finally:
         destination.close()
+
+
+def test_forwarding_late_connection_is_closed_after_shutdown(monkeypatch):
+    from types import SimpleNamespace
+    from mockssh import server as implementation
+    entered, release = threading.Event(), threading.Event()
+    destination = socket.socket()
+    results = []
+
+    def connect(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return destination
+
+    monkeypatch.setattr(socket, 'create_connection', connect)
+    handler = implementation.Handler.__new__(implementation.Handler)
+    handler.command_queues = {}
+    handler.transport = SimpleNamespace(start_server=lambda **kwargs: None,
+                                        accept=lambda: None, close=lambda: None)
+    worker = threading.Thread(target=lambda: results.append(
+        handler.check_channel_direct_tcpip_request(1, None, ('localhost', 80))))
+    try:
+        worker.start()
+        assert entered.wait(5)
+        handler.run()
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert results == [paramiko.OPEN_FAILED_CONNECT_FAILED]
+        assert destination.fileno() == -1
+        assert not handler.forward_sockets
+    finally:
+        release.set()
+        worker.join(5)
+        destination.close()
+
+
+def test_forwarding_channel_closes_when_destination_close_fails():
+    from types import SimpleNamespace
+    from mockssh.server import Handler
+    closed = []
+
+    def close_destination():
+        raise OSError('close failed')
+
+    handler = Handler.__new__(Handler)
+    handler.forward = lambda *args: None
+    with pytest.raises(OSError, match='close failed'):
+        handler.handle_forward(SimpleNamespace(close=lambda: closed.append(True)),
+                               SimpleNamespace(close=close_destination))
+    assert closed == [True]

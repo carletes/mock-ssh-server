@@ -222,6 +222,8 @@ class _CommandQueue(Queue):
 
 class Handler(paramiko.ServerInterface):
     forward_sockets = None
+    _forward_lock = None
+    _forwarding_closed = False
     log = logging.getLogger(__name__)
 
     def __init__(self, server, client_conn):
@@ -253,6 +255,8 @@ class Handler(paramiko.ServerInterface):
             **handlers, MSG_CHANNEL_REQUEST: handle_and_reply}
 
     def run(self):
+        if self._forward_lock is None:
+            self._forward_lock = threading.Lock()
         try:
             self.transport.start_server(server=self)
             while True:
@@ -262,7 +266,8 @@ class Handler(paramiko.ServerInterface):
                 # For subclasses with their own check_channel_request() and
                 # handle_client()
                 self.command_queues.setdefault(channel.get_id(), _CommandQueue())
-                destination = (self.forward_sockets or {}).pop(channel.get_id(), None)
+                with self._forward_lock:
+                    destination = (self.forward_sockets or {}).pop(channel.get_id(), None)
                 target = self.handle_client if destination is None else self.handle_forward
                 args = (channel,) if destination is None else (channel, destination)
                 try:
@@ -270,17 +275,25 @@ class Handler(paramiko.ServerInterface):
                     t.daemon = True
                     t.start()
                 except Exception:
-                    if destination is not None:
-                        destination.close()
-                    with contextlib.suppress(EOFError):
-                        channel.close()
+                    try:
+                        if destination is not None:
+                            destination.close()
+                    finally:
+                        with contextlib.suppress(EOFError):
+                            channel.close()
                     raise
         finally:
-            self.transport.close()
-            for connection in list((self.forward_sockets or {}).values()):
-                connection.close()
-            if self.forward_sockets is not None:
-                self.forward_sockets.clear()
+            try:
+                self.transport.close()
+            finally:
+                with self._forward_lock:
+                    self._forwarding_closed = True
+                    pending = list((self.forward_sockets or {}).values())
+                    if self.forward_sockets is not None:
+                        self.forward_sockets.clear()
+                for connection in pending:
+                    with contextlib.suppress(OSError):
+                        connection.close()
 
     def handle_client(self, channel):
         try:
@@ -321,15 +334,21 @@ class Handler(paramiko.ServerInterface):
                 self.log.debug("Tried to close already closed channel")
 
     def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        if self._forward_lock is None:
+            self._forward_lock = threading.Lock()
         try:
             if not 0 <= destination[1] <= 65535:
                 return paramiko.OPEN_FAILED_CONNECT_FAILED
             connection = socket.create_connection(destination, timeout=5)
         except (OSError, ValueError, OverflowError):
             return paramiko.OPEN_FAILED_CONNECT_FAILED
-        if self.forward_sockets is None:
-            self.forward_sockets = {}
-        self.forward_sockets[chanid] = connection
+        with self._forward_lock:
+            if self._forwarding_closed:
+                connection.close()
+                return paramiko.OPEN_FAILED_CONNECT_FAILED
+            if self.forward_sockets is None:
+                self.forward_sockets = {}
+            self.forward_sockets[chanid] = connection
         return paramiko.OPEN_SUCCEEDED
 
     def handle_forward(self, channel, destination):
@@ -338,11 +357,11 @@ class Handler(paramiko.ServerInterface):
         except Exception:
             self.log.error("Error forwarding channel %s", channel, exc_info=True)
         finally:
-            destination.close()
             try:
-                channel.close()
-            except EOFError:
-                pass
+                destination.close()
+            finally:
+                with contextlib.suppress(EOFError):
+                    channel.close()
 
     def forward(self, channel, destination):
         def send(target, data, stopped, drain=False):
