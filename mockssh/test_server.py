@@ -244,6 +244,36 @@ def test_stop_waits_for_accept(user_key_path: str, monkeypatch: MonkeyPatch):
     assert still_open == [True]
 
 
+def test_thread_does_not_close_socket_during_stop(user_key_path: str,
+                                                  monkeypatch: MonkeyPatch):
+    still_open: list[bool] = []
+
+    class SlowShutdown(socket.socket):
+        def shutdown(self, how):
+            # Time for the server thread to notice the stop
+            thread.join(timeout=0.5)
+            still_open.append(self.fileno() != -1)
+            super().shutdown(how)
+
+    class ImpatientSelector(selectors.SelectSelector):
+        def select(self, timeout=None):
+            return super().select(timeout=0.01)
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", SlowShutdown)
+        server = Server({"user": user_key_path})
+        m.setattr(selectors, "DefaultSelector", ImpatientSelector)
+        server.__enter__()
+        thread = server._thread
+        assert thread is not None
+        server.client("user").close()
+    server.__exit__()
+    # Once closed, its descriptor could already belong to another server
+    assert still_open == [True]
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
 def test_accepted_socket_is_blocking(server: Server, monkeypatch: MonkeyPatch):
     received: Queue[bytes | OSError] = Queue()
 

@@ -343,8 +343,10 @@ class Server(object):
             selector.close()
         except (OSError, ValueError):
             pass
-        # Still open if the server was started again without being stopped
-        sock.close()
+        # Still open if the server was started again without being stopped.
+        # With the lock, __exit__() can't be about to shut this socket down.
+        with self._lock:
+            sock.close()
 
     def __exit__(self, *exc_info) -> None:
         self._thread = None
