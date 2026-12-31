@@ -221,8 +221,10 @@ class Handler(paramiko.ServerInterface):
 
     def handle_client(self, channel):
         try:
+            # The channel may be a wrapper of a subclass, which only has what
+            # 0.9.1 needed: no get_id() and no "closed"
             command = self.command_queues.setdefault(
-                channel.get_id(), Queue()).get(block=True)
+                channel.chanid, Queue()).get(block=True)
             self.log.debug("Executing %s", command)
             # Elsewhere a command need not be valid UTF-8
             if sys.platform == "win32" and isinstance(command, bytes):
@@ -244,7 +246,7 @@ class Handler(paramiko.ServerInterface):
                     status = 128 - status
                 # On a closed channel it breaks the protocol, and clients may
                 # drop the connection.
-                if not channel.closed:
+                if not getattr(channel, "closed", False):
                     channel.send_exit_status(status)
         except Exception:
             self.log.error("Error handling client (channel: %s)", channel,

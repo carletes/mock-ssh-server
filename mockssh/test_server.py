@@ -236,6 +236,31 @@ def test_own_check_channel_request_and_handle_client(server: Server,
             assert stdout.read() == f"faked: {i}".encode()
 
 
+def test_channel_in_wrapper(server: Server, monkeypatch: MonkeyPatch):
+    class Wrapper:
+        """Has only what handle_client() of 0.9.1 needed."""
+
+        def __init__(self, channel):
+            self.chanid = channel.chanid
+            self.fileno = channel.fileno
+            self.recv = channel.recv
+            self.sendall = lambda data: channel.sendall(data.upper())
+            self.sendall_stderr = channel.sendall_stderr
+            self.send_exit_status = channel.send_exit_status
+            self.close = channel.close
+
+    class WrappingHandler(Handler):
+        def handle_client(self, channel):
+            super().handle_client(Wrapper(channel))
+
+    monkeypatch.setattr(server, "handler_cls", WrappingHandler)
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("echo hi& exit 3" if sys.platform == "win32"
+                                      else "echo hi; exit 3", timeout=30)
+        assert stdout.read().strip() == b"HI"
+        assert stdout.channel.recv_exit_status() == 3
+
+
 def test_popen_without_context_manager(server: Server, monkeypatch: MonkeyPatch):
     processes = []
 
