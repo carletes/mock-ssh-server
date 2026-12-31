@@ -5,6 +5,7 @@ import os
 import selectors
 import socket
 import subprocess
+import sys
 import threading
 from queue import Queue
 
@@ -156,9 +157,11 @@ class Handler(paramiko.ServerInterface):
 
     def handle_client(self, channel):
         try:
-            command = self.command_queues[channel.get_id()].get(block=True)
+            command = self.command_queues.setdefault(
+                channel.get_id(), Queue()).get(block=True)
             self.log.debug("Executing %s", command)
-            if isinstance(command, bytes):
+            # Elsewhere a command need not be valid UTF-8
+            if sys.platform == "win32" and isinstance(command, bytes):
                 command = command.decode("utf-8")
             with subprocess.Popen(command, shell=True,
                                   stdin=subprocess.PIPE,
@@ -226,7 +229,8 @@ class Handler(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
     def check_channel_exec_request(self, channel, command):
-        self.command_queues[channel.get_id()].put(command)
+        # A subclass may have replaced check_channel_request()
+        self.command_queues.setdefault(channel.get_id(), Queue()).put(command)
         return True
 
     def check_channel_request(self, kind, chanid):
@@ -260,9 +264,21 @@ class Server(object):
         self._userdata = {}
         self._users_cached = None
         for uid, credential in users.items():
-            user_data = UserData(credential)
-            self._userdata[uid] = user_data
+            if isinstance(credential, collections.abc.Mapping):
+                self._userdata[uid] = UserData(credential)
+            else:
+                # Subclasses may override add_user()
+                self.add_user(uid, credential)
 
+    def __getstate__(self):
+        # Lets a server that is not running be copied
+        state = self.__dict__.copy()
+        del state["_lock"]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     @property
     def _users(self):
@@ -401,7 +417,7 @@ class Server(object):
     @property
     def port(self) -> int:
         if self._socket is None:
-            raise RuntimeError("Server not running")
+            raise AttributeError("Server not running")
         return self._socket.getsockname()[1]
 
     @property

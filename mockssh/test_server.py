@@ -1,8 +1,12 @@
 import codecs
+import copy
 import errno
+import logging
+import os
 import platform
 import selectors
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -60,6 +64,101 @@ def test_exec_quoted_non_ascii_path(server: Server, tmp_path: Path):
         assert stdout.read().decode("ascii").strip() == ascii(["two words", "\u00e9"])
         assert stderr.read() == b""
         assert stdout.channel.recv_exit_status() == 0
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32",
+                                reason="Windows needs commands as text")
+
+
+@posix_only
+def test_command_that_is_not_utf8(server: Server, tmp_path: Path):
+    target = os.fsencode(tmp_path) + b"/caf\xe9"
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, stderr = c.exec_command(b"echo hi > '" + target + b"'",  # type: ignore[arg-type]
+                                           timeout=30)
+        assert stdout.read() + stderr.read() == b""
+        assert stdout.channel.recv_exit_status() == 0
+    assert os.listdir(os.fsencode(tmp_path)) == [b"caf\xe9"]
+
+
+@posix_only
+def test_popen_gets_bytes(server: Server, monkeypatch: MonkeyPatch,
+                          caplog: pytest.LogCaptureFixture):
+    # Tests of other projects replace Popen to fake a command
+    caplog.set_level(logging.DEBUG, "mockssh.server")
+
+    def fake(command, **kwargs):
+        return subprocess.Popen(b"echo faked: " + command, **kwargs)
+
+    monkeypatch.setattr(mockssh.server, "subprocess",
+                        SimpleNamespace(Popen=fake, PIPE=subprocess.PIPE))
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("deploy", timeout=30)
+        assert stdout.read() == b"faked: deploy\n"
+    assert "Executing b'deploy'" in caplog.text
+
+
+def test_command_as_text(server: Server, monkeypatch: MonkeyPatch,
+                         caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG, "mockssh.server")
+
+    class TextHandler(Handler):
+        def check_channel_exec_request(self, channel, command):
+            return super().check_channel_exec_request(channel, command.decode())
+
+    monkeypatch.setattr(server, "handler_cls", TextHandler)
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("echo text", timeout=30)
+        assert stdout.read().strip() == b"text"
+        assert stdout.channel.recv_exit_status() == 0
+    assert "Executing echo text" in caplog.text
+
+
+def test_own_check_channel_request(server: Server, monkeypatch: MonkeyPatch):
+    class OwnCheck(Handler):
+        def check_channel_request(self, kind, chanid):
+            return paramiko.OPEN_SUCCEEDED
+
+    monkeypatch.setattr(server, "handler_cls", OwnCheck)
+    with server.client(list(server.users)[0]) as c:
+        for i in range(5):
+            _, stdout, _ = c.exec_command(f"echo {i}", timeout=30)
+            assert int(stdout.read()) == i
+
+
+def test_no_port_unless_running(user_key_path: str):
+    server = Server({"user": user_key_path})
+    assert not hasattr(server, "port")
+    with raises(AttributeError, match="Server not running"):
+        server.client("user")
+    with server:
+        assert server.port > 0
+    assert not hasattr(server, "port")
+
+
+def test_users_are_added_by_add_user(user_key_path: str):
+    added = []
+
+    class OwnServer(Server):
+        def add_user(self, uid, private_key_path, keytype="ssh-rsa"):
+            added.append(uid)
+            super().add_user(uid, private_key_path, keytype)
+
+    server = OwnServer({
+        "user": user_key_path,
+        # Unknown to subclasses written for 0.9.1
+        "other": {"type": "password", "password": "secret"},
+    })
+    assert added == ["user"]
+    assert list(server.users) == ["user", "other"]
+
+
+def test_deepcopy(user_key_path: str):
+    copied = copy.deepcopy(Server({}))
+    copied.add_user("user", user_key_path)
+    with copied as server, server.client("user") as c:
+        _, stdout, _ = c.exec_command("echo 42", timeout=30)
+        assert int(stdout.read()) == 42
 
 
 @pytest.mark.skipif(sys.platform != "win32",

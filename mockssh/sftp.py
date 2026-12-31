@@ -109,16 +109,22 @@ class SFTPHandle(paramiko.SFTPHandle):
     # when data is appended.
     @returns_sftp_error
     def read(self, offset, length):
-        self.file_obj.seek(offset)
-        return self.file_obj.read(length)
+        readfile = self.readfile
+        readfile.seek(offset)
+        return readfile.read(length)
 
     @returns_sftp_error
     def write(self, offset, data):
+        writefile = self.writefile
         if not self.flags & os.O_APPEND:
-            self.file_obj.seek(offset)
+            writefile.seek(offset)
         while data:
             # An unbuffered file may write only a part
-            data = data[self.file_obj.write(data):]
+            written = writefile.write(data)
+            if written is None:
+                break  # A file-like object that does not say
+            data = data[written:]
+        writefile.flush()
         return paramiko.SFTP_OK
 
     def stat(self):

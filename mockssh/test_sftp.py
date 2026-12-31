@@ -10,9 +10,17 @@ import time
 import paramiko
 import pytest
 from pytest import fixture, raises
-from paramiko.sftp import CMD_FSETSTAT, CMD_READ, CMD_SETSTAT, int64
+from paramiko.sftp import CMD_FSETSTAT, CMD_READ, CMD_SETSTAT
 from paramiko.sftp_attr import SFTPAttributes
 from paramiko.sftp_client import SFTPClient
+
+import mockssh.sftp
+from mockssh.server import Handler
+
+try:
+    from paramiko.sftp import int64
+except ImportError:  # Paramiko 2
+    from paramiko.py3compat import long as int64  # type: ignore
 
 
 def files_equal(fname1: str, fname2: str) -> bool:
@@ -132,6 +140,78 @@ def test_read_write_only_file(sftp_client: SFTPClient, hello_file: str):
         with raises(IOError):
             # The client itself refuses f.read()
             sftp_client._request(CMD_READ, f.handle, int64(0), 5)  # type: ignore[attr-defined]
+
+
+def open_with(server, monkeypatch, open_file):
+    """Make the server open files with open_file(path, flags)."""
+
+    class Interface(mockssh.sftp.SFTPServerInterface):
+        def open(self, path, flags, attr):
+            return open_file(path, flags)
+
+    class OwnHandler(Handler):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.transport.set_subsystem_handler("sftp", paramiko.SFTPServer,
+                                                 Interface)
+
+    monkeypatch.setattr(server, "handler_cls", OwnHandler)
+    return server.client(tuple(server.users)[0])
+
+
+def test_buffered_handle_is_flushed(server, hello_file: str, monkeypatch):
+    def open_file(path, flags):
+        return mockssh.sftp.SFTPHandle(open(hello_file, "r+b"), flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        with client.open_sftp().open(hello_file, "r+") as f:
+            f.write(b"J")
+            f.flush()
+            with open(hello_file, "rb") as local:
+                assert local.read() == b"Jello world"
+
+
+class InMemory:
+    """A file-like object whose write() returns None."""
+
+    def __init__(self, data=b""):
+        self.data, self.position = bytearray(data), 0
+
+    def seek(self, position):
+        self.position = position
+
+    def read(self, length):
+        return bytes(self.data[self.position:self.position + length])
+
+    def write(self, data):
+        self.data[self.position:self.position + len(data)] = data
+
+    def flush(self):
+        pass
+
+
+def test_handle_with_own_files(server, hello_file: str, monkeypatch):
+    source, target = InMemory(b"source"), InMemory()
+
+    class OwnFiles(mockssh.sftp.SFTPHandle):
+        readfile = property(lambda self: source)  # type: ignore[assignment]
+        writefile = property(lambda self: target)  # type: ignore[assignment]
+
+    def open_file(path, flags):
+        return OwnFiles(open(hello_file, "rb"), flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        sftp = client.open_sftp()
+        channel = sftp.get_channel()
+        assert channel is not None
+        channel.settimeout(10)
+        with sftp.open("any", "r+") as f:
+            f.write(b"target")
+            f.seek(0)
+            assert f.read(6) == b"source"
+    assert target.data == b"target"
+    with open(hello_file, "rb") as local:
+        assert local.read() == b"hello world"
 
 
 windows_only = pytest.mark.skipif(sys.platform != "win32",
