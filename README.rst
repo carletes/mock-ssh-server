@@ -12,13 +12,14 @@ Sample usage
 As a `py.test`_ fixture::
 
     import os
+    import tempfile
 
-    from pytest import yield_fixture
+    from pytest import fixture
 
     import mockssh
 
 
-    @yield_fixture()
+    @fixture()
     def server():
         users = {
             "sample-user": "/path/to/user-private-key",
@@ -54,6 +55,4 @@ User configuration
 
 
 .. _paramiko: http://www.paramiko.org/
-.. _py.test:  http://pytest.org/latest/
-.. image:: https://travis-ci.org/carletes/mock-ssh-server.svg
-	   :target: https://travis-ci.org/carletes/mock-ssh-server
+.. _py.test:  https://docs.pytest.org/en/stable/
