@@ -1,5 +1,7 @@
 import errno
+import io
 import random
+import selectors
 import string
 import sys
 import os
@@ -14,7 +16,8 @@ import pytest
 import mockssh.server as server_module
 import mockssh.streaming as streaming_module
 
-from mockssh.server import Server
+from mockssh.server import Handler, Server
+from mockssh.streaming import Stream, StreamTransfer
 
 # An exception that escapes a server thread must fail the test
 pytestmark = pytest.mark.filterwarnings(
@@ -481,3 +484,429 @@ def test_server_error_ends_command_waiting_for_input(
         assert stdout.read() == b''
         assert wait_for_child(child_processes).wait(timeout=5) == 0
     assert_threads_end(threads)
+
+
+def own_handler(transfer=StreamTransfer, finish=lambda process: None, **options):
+    """Return a Handler with its own handle_client(), as written for 0.9.1."""
+
+    class OwnHandler(Handler):
+        def handle_client(self, channel):
+            try:
+                command = self.command_queues[channel.chanid].get(block=True)
+                process = subprocess.Popen(command.decode(), shell=True,
+                                           stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, **options)
+                transfer(channel, process).run()
+                process.wait()
+                finish(process)
+                channel.send_exit_status(process.returncode)
+            finally:
+                channel.close()
+
+    return OwnHandler
+
+
+def test_own_handler_closes_pipes(server, monkeypatch):
+    def finish(process):
+        process.stdin.close()
+        process.stdout.close()
+        process.stderr.close()
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(finish=finish))
+    with server.client(first_user(server)) as client:
+        _, stdout, _ = client.exec_command('echo hi', timeout=10)
+        assert stdout.read().strip() == b'hi'
+        assert stdout.channel.recv_exit_status() == 0
+
+
+@pytest.mark.parametrize('options', [{'bufsize': 0}, {'text': True}],
+                         ids=['unbuffered', 'text'])
+def test_own_handler_with_other_pipes(server, monkeypatch, tmp_path, options):
+    monkeypatch.setattr(server, 'handler_cls', own_handler(**options))
+    command = _script_command(
+        tmp_path,
+        'import sys\n'
+        'print("one")\n'
+        'print("two")\n'
+        'print("error", file=sys.stderr)\n'
+        'print(sys.stdin.readline().strip())\n'
+        'sys.exit(3)\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        stdin.write('three\n')
+        assert stdout.read().split() == [b'one', b'two', b'three']
+        assert stderr.read().strip() == b'error'
+        assert stdout.channel.recv_exit_status() == 3
+
+
+def test_stdin_is_closed_once(server, monkeypatch):
+    # The input thread and the handler both close it. The second time, the
+    # descriptor may already belong to somebody else.
+    closed = []
+
+    class Stdin:
+        def __init__(self, stdin):
+            self.stdin = stdin
+
+        def __getattr__(self, name):
+            return getattr(self.stdin, name)
+
+        def close(self):
+            if not self.stdin.closed:
+                closed.append(threading.current_thread())
+            self.stdin.close()
+
+    class Recording(StreamTransfer):
+        def __init__(self, ssh_channel, process):
+            process.stdin = Stdin(process.stdin)
+            super().__init__(ssh_channel, process)
+
+    def finish(process):
+        process.stdin.close()
+        assert process.stdin.closed
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Recording, finish))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write('hi')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'hi'
+        assert stdout.channel.recv_exit_status() == 0
+    assert len(closed) == 1
+
+
+@pytest.fixture
+def pipe():
+    if sys.platform == 'win32':
+        pytest.skip('tests the POSIX path')
+    read_end, write_end = os.pipe()
+    with os.fdopen(read_end, 'rb') as reader:
+        with os.fdopen(write_end, 'wb', buffering=0) as writer:
+            yield reader, writer
+
+
+def test_no_write_after_close(pipe):
+    # The descriptor may belong to another file then
+    reader, stdin = pipe
+    writer = streaming_module.PipeWriter(stdin, 0.01)
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(writer.write(b'x' * 1024 * 1024)))
+    thread.start()
+    assert reader.read(1) == b'x'
+    writer.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert results == [False]
+    assert writer.write(b'more') is False
+    writer.close()
+
+
+def test_close_during_write(pipe, monkeypatch):
+    # close() gives up while a write takes long. The write then closes it.
+    reader, stdin = pipe
+    writer = streaming_module.PipeWriter(stdin, 0.01)
+    os_write = os.write
+
+    def slow_write(fd, data):
+        if fd == writer.fileno():
+            writer.close()
+        return os_write(fd, data)
+
+    monkeypatch.setattr(os, 'write', slow_write)
+    writer.write(b'x')
+    assert stdin.closed
+    assert reader.read() == b'x'
+
+
+def test_stream_with_flush():
+    source, written, flushed = [b'a', b'b', b''], [], []
+    stream = Stream(None, lambda: source.pop(0), written.append,
+                    lambda: flushed.append(True))
+    stream.drain()
+    assert written == [b'a', b'b']
+    assert flushed == [True, True]
+
+
+def test_call_forms_of_0_9_1(tmp_path):
+    with open(tmp_path / 'output', 'w+b') as f:
+        f.write(b'one\n')
+        f.seek(0)
+        written = []
+        # Called on the class
+        StreamTransfer.process_to_ssh(f, written.append).drain()
+        assert written == [b'one\n']
+    ready = [(SimpleNamespace(data='stream'), None)]
+    selector = SimpleNamespace(select=lambda timeout: ready)
+    assert list(StreamTransfer.ready_streams(selector)) == ['stream']
+
+
+def test_transfer_subclass_changes_input_and_output(server, monkeypatch):
+    flushed = []
+
+    class Changed(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            stream = super().ssh_to_process(channel, process_stream)
+            write = stream.write
+
+            def write_upper(data):
+                write(data.upper())  # Returns None
+
+            stream.write = write_upper
+            stream.flush = lambda: flushed.append(True)
+            return stream
+
+        @staticmethod
+        def process_to_ssh(process_stream, write_func):
+            return StreamTransfer.process_to_ssh(
+                process_stream, lambda data: write_func(b'<' + data))
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Changed))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write('hi')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'<HI'
+    assert flushed
+
+
+def test_line_is_sent_in_one_piece(server, monkeypatch, tmp_path):
+    sent = []
+
+    class Recording(StreamTransfer):
+        def __init__(self, ssh_channel, process):
+            # Wait for the whole line, which fits in the pipe
+            process.wait()
+            sendall = ssh_channel.sendall
+
+            def record(data):
+                sent.append(len(data))
+                sendall(data)
+
+            ssh_channel.sendall = record
+            super().__init__(ssh_channel, process)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Recording))
+    size = 3000  # Windows pipes hold 4 KB
+    command = _script_command(
+        tmp_path, f'import os; os.write(1, b"x" * {size - 1} + b"\\n")\n')
+    with server.client(first_user(server)) as client:
+        _, stdout, _ = client.exec_command(command, timeout=10)
+        assert len(stdout.read()) == size
+    assert [n for n in sent if n] == [size]
+
+
+@pytest.mark.parametrize('name', ['BUFFER_SIZE', 'OUTPUT_BUFFER_SIZE'])
+def test_buffer_size_of_subclass(server, monkeypatch, name):
+    sizes = []
+
+    class Small(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            return super().ssh_to_process(self.record(channel), process_stream)
+
+        def record(self, channel):
+            def recv(size):
+                sizes.append(size)
+                return channel.recv(size)
+            return SimpleNamespace(recv=recv)
+
+    monkeypatch.setattr(Small, name, 7)
+    pieces = []
+
+    class Recording(Small):
+        def __init__(self, ssh_channel, process):
+            sendall = ssh_channel.sendall
+
+            def record(data):
+                pieces.append(len(data))
+                sendall(data)
+
+            ssh_channel.sendall = record
+            super().__init__(ssh_channel, process)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Recording))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write(b'x' * 20 + b'\n')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'x' * 20 + b'\n'
+    # As in 0.9.1, BUFFER_SIZE is only for input
+    if name == 'BUFFER_SIZE':
+        assert max(sizes) == 7
+    else:
+        assert max(pieces) == 7
+        assert max(sizes) == 1024
+
+
+def test_input_written_to_process_stdin(server, monkeypatch, tmp_path):
+    # In 0.9.1 this was the object that ssh_to_process() gets
+    size = 1000000
+
+    class OwnInput(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            assert process_stream is self.process.stdin
+            assert process_stream.fileno() >= 0
+            return Stream(channel, lambda: channel.recv(1024),
+                          lambda data: self.process.stdin.write(data),
+                          lambda: self.process.stdin.flush())
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(OwnInput))
+    command = _script_command(
+        tmp_path,
+        'import sys, time\n'
+        'time.sleep(0.3)\n'
+        f'print(len(sys.stdin.buffer.read({size})))\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(command, timeout=20)
+        stdin.write(b'x' * size)
+        assert int(stdout.read()) == size
+        assert stdout.channel.recv_exit_status() == 0
+
+
+def test_input_written_before_run(server, monkeypatch):
+    class Greeting(StreamTransfer):
+        def __init__(self, ssh_channel, process):
+            process.stdin.write(b'before ')  # Not flushed
+            super().__init__(ssh_channel, process)
+            process.stdin.write(b'between ')
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Greeting))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write('after')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'before between after'
+
+
+def test_input_closed_before_run(server, monkeypatch):
+    # An empty input. What the client sends is discarded.
+    class Empty(StreamTransfer):
+        def __init__(self, ssh_channel, process):
+            process.stdin.close()
+            super().__init__(ssh_channel, process)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Empty))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        try:
+            stdin.write('ignored')
+        except OSError:
+            pass  # The command has ended already
+        assert stdout.read() == b''
+        assert stdout.channel.recv_exit_status() == 0
+
+
+def test_ready_streams_without_timeout(server, monkeypatch):
+    if sys.platform == 'win32':
+        pytest.skip('tests the POSIX path')
+
+    class Old(StreamTransfer):
+        @staticmethod
+        def ready_streams(selector):
+            return [key.data for key, _ in selector.select(timeout=-1)]
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Old))
+    with server.client(first_user(server)) as client:
+        _, stdout, _ = client.exec_command('echo hi; exit 3', timeout=10)
+        assert stdout.read() == b'hi\n'
+        assert stdout.channel.recv_exit_status() == 3
+
+
+def test_run_of_0_9_1(server, monkeypatch):
+    # Not supported, so its commands get no input. Input that is sent anyway
+    # must not hold up the output, the exit status or the connection.
+    if sys.platform == 'win32':
+        pytest.skip('0.9.1 did not support Windows')
+
+    class Old(StreamTransfer):
+        def run(self):
+            with selectors.DefaultSelector() as selector:
+                for stream in self.streams:
+                    selector.register(stream.fd, selectors.EVENT_READ,
+                                      data=stream)
+                self.transfer(selector)
+                self.drain(selector)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Old))
+    size = 2 * 1024 * 1024
+    with server.client(first_user(server)) as client:
+        for unread in (0, 192 * 1024, 192 * 1024, 0):
+            stdin, stdout, stderr = client.exec_command(
+                f'echo ready; sleep 0.3; head -c {size} /dev/zero; '
+                'echo error >&2; exit 3', timeout=10)
+            assert stdout.readline() == 'ready\n'
+            stdin.write(b'x' * unread)
+            assert len(stdout.read()) == size
+            assert stderr.read() == b'error\n'
+            assert stdout.channel.recv_exit_status() == 3
+
+
+def test_output_without_descriptor():
+    written = []
+    StreamTransfer.process_to_ssh(io.BytesIO(b'text'), written.append).drain()
+    assert written == [b'text']
+
+
+def test_input_after_write_error(server, monkeypatch, tmp_path):
+    # More than the SSH window, and nothing reads the output until it is sent
+    size = 5 * 1024 * 1024
+
+    class Broken(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            def write(data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+            return Stream(channel, lambda: channel.recv(1024), write,
+                          process_stream.flush)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Broken))
+    command = _script_command(
+        tmp_path,
+        'import sys, time\n'
+        'print(len(sys.stdin.buffer.read()))\n'
+        'sys.stdout.flush()\n'
+        'time.sleep(3)\n')
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(command, timeout=10)
+        # Fails if the rest isn't read before the command ends
+        stdin.write(b'x' * size)
+        # The command got EOF
+        assert int(stdout.read()) == 0
+        assert stdout.channel.recv_exit_status() == 0
+
+
+def test_stream_with_own_transfer(server, monkeypatch):
+    class Doubled(Stream):
+        def transfer(self):
+            data = self.read()
+            self.write(data * 2)
+            self.flush()
+            return data
+
+    class Own(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            return Doubled(channel, lambda: channel.recv(1024),
+                           process_stream.write, process_stream.flush)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Own))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write('hi')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'hihi'
+
+
+def test_text_input(server, monkeypatch):
+    class Text(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            return Stream(channel, lambda: channel.recv(1024).decode(),
+                          process_stream.write, process_stream.flush)
+
+    monkeypatch.setattr(server, 'handler_cls',
+                        own_handler(Text, encoding='utf-8'))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command('sort', timeout=10)
+        stdin.write('hi\n')
+        stdin.channel.shutdown_write()
+        assert stdout.read().split() == [b'hi']
