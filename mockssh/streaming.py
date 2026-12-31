@@ -329,7 +329,12 @@ class StreamTransfer:
             for stream in self.ready_streams(selector):
                 if not stream.transfer():
                     selector.unregister(stream.fd)
+                    # Only a run() copied from 0.9.1 registers the input too
+                    if stream.fd is self.channel:
+                        self._input_pipe.close()
 
     def drain(self, selector):
         for stream in self.ready_streams(selector):
-            stream.drain()
+            # The EOF of the input may never come. See transfer().
+            if stream.fd is not self.channel:
+                stream.drain()

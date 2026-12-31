@@ -795,7 +795,8 @@ def test_ready_streams_without_timeout(server, monkeypatch):
         assert stdout.channel.recv_exit_status() == 3
 
 
-def test_run_of_0_9_1(server, monkeypatch):
+@pytest.fixture
+def run_of_0_9_1(server, monkeypatch):
     if sys.platform == 'win32':
         pytest.skip('0.9.1 did not support Windows')
 
@@ -809,12 +810,36 @@ def test_run_of_0_9_1(server, monkeypatch):
                 self.drain(selector)
 
     monkeypatch.setattr(server, 'handler_cls', own_handler(Old))
+
+
+def test_run_of_0_9_1(server, run_of_0_9_1):
     with server.client(first_user(server)) as client:
         stdin, stdout, stderr = client.exec_command(
             'head -n1; echo error >&2; exit 3', timeout=10)
         stdin.write('typed\n')
         assert stdout.read() == b'typed\n'
         assert stderr.read() == b'error\n'
+        assert stdout.channel.recv_exit_status() == 3
+
+
+def test_run_of_0_9_1_with_input_eof(server, run_of_0_9_1):
+    with server.client(first_user(server)) as client:
+        for _ in range(5):
+            stdin, stdout, _ = client.exec_command('cat; exit 3', timeout=10)
+            stdin.write('typed')
+            stdin.channel.shutdown_write()
+            assert stdout.read() == b'typed'
+            assert stdout.channel.recv_exit_status() == 3
+
+
+def test_run_of_0_9_1_with_unread_input(server, run_of_0_9_1):
+    # The client never sends EOF
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(
+            'echo ready; sleep 0.5; exit 3', timeout=10)
+        assert stdout.readline() == 'ready\n'
+        stdin.write(b'x' * 192 * 1024)
+        assert stdout.read() == b''
         assert stdout.channel.recv_exit_status() == 3
 
 
