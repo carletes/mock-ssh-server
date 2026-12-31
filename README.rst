@@ -77,10 +77,13 @@ Destinations are reached from the server host. Connection failures are returned
 as SSH channel-open failures. Remote forwarding (``tcpip-forward``) is unsupported.
 
 Connecting to a slow destination can delay other channels on the same SSH
-connection by up to five seconds. Open forwards can continue after the server
+connection. The connection timeout is five seconds per resolved address, in
+addition to DNS lookup time. Open forwards can continue after the server
 context exits, until the client disconnects. Received upload data is drained
 after disconnect; a destination that makes no write progress for five seconds
-is abandoned so the forwarding thread can exit.
+is abandoned so the forwarding thread can exit. For large uploads, close the
+forwarding channel and let the destination receive EOF before closing the whole
+SSH connection. A whole-connection close can discard bytes still in transit.
 
 Windows
 -------

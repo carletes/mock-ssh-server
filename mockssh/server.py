@@ -221,13 +221,13 @@ class _CommandQueue(Queue):
 
 
 class Handler(paramiko.ServerInterface):
+    forward_sockets = None
     log = logging.getLogger(__name__)
 
     def __init__(self, server, client_conn):
         self.server = server
         self.thread = None
         self.command_queues = {}
-        self.forward_sockets = {}
         client, _ = client_conn
         self.transport = t = paramiko.Transport(client)
         t.add_server_key(paramiko.RSAKey(filename=SERVER_KEY_PATH))
@@ -262,23 +262,30 @@ class Handler(paramiko.ServerInterface):
                 # For subclasses with their own check_channel_request() and
                 # handle_client()
                 self.command_queues.setdefault(channel.get_id(), _CommandQueue())
-                t = threading.Thread(target=self.handle_client, args=(channel,))
-                t.daemon = True
-                t.start()
+                destination = (self.forward_sockets or {}).pop(channel.get_id(), None)
+                target = self.handle_client if destination is None else self.handle_forward
+                args = (channel,) if destination is None else (channel, destination)
+                try:
+                    t = threading.Thread(target=target, args=args)
+                    t.daemon = True
+                    t.start()
+                except Exception:
+                    if destination is not None:
+                        destination.close()
+                    with contextlib.suppress(EOFError):
+                        channel.close()
+                    raise
         finally:
             self.transport.close()
-            for connection in list(self.forward_sockets.values()):
+            for connection in list((self.forward_sockets or {}).values()):
                 connection.close()
-            self.forward_sockets.clear()
+            if self.forward_sockets is not None:
+                self.forward_sockets.clear()
 
     def handle_client(self, channel):
         try:
             # The channel may be a wrapper of a subclass, which only has what
             # 0.9.1 needed: no get_id() and no "closed"
-            destination = self.forward_sockets.pop(channel.chanid, None)
-            if destination is not None:
-                self.forward(channel, destination)
-                return
             command = self.command_queues.setdefault(
                 channel.chanid, _CommandQueue()).get(block=True)
             self.log.debug("Executing %s", command)
@@ -320,8 +327,22 @@ class Handler(paramiko.ServerInterface):
             connection = socket.create_connection(destination, timeout=5)
         except (OSError, ValueError, OverflowError):
             return paramiko.OPEN_FAILED_CONNECT_FAILED
+        if self.forward_sockets is None:
+            self.forward_sockets = {}
         self.forward_sockets[chanid] = connection
         return paramiko.OPEN_SUCCEEDED
+
+    def handle_forward(self, channel, destination):
+        try:
+            self.forward(channel, destination)
+        except Exception:
+            self.log.error("Error forwarding channel %s", channel, exc_info=True)
+        finally:
+            destination.close()
+            try:
+                channel.close()
+            except EOFError:
+                pass
 
     def forward(self, channel, destination):
         def send(target, data, stopped, drain=False):

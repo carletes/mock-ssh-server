@@ -358,3 +358,125 @@ def test_forwarding_drain_clock_excludes_connected_stall(monkeypatch):
     handler.transport = SimpleNamespace(is_active=lambda: True)
     handler.forward(Channel(), Destination())
     assert bytes(received) == b'buffered upload'
+
+
+@pytest.mark.parametrize('custom_init', [False, True])
+def test_forwarding_with_custom_handler(server, custom_init):
+    from mockssh.server import Handler, SERVER_KEY_PATH
+    commands = []
+
+    class CustomHandler(Handler):
+        def __init__(self, server, client_conn):
+            if not custom_init:
+                super().__init__(server, client_conn)
+                return
+            self.server = server
+            self.command_queues = {}
+            self.transport = paramiko.Transport(client_conn[0])
+            self.transport.add_server_key(paramiko.RSAKey(filename=SERVER_KEY_PATH))
+            self._hold_commands_until_reply()
+
+        def handle_client(self, channel):
+            commands.append(channel.chanid)
+            super().handle_client(channel)
+
+    server.handler_cls = CustomHandler
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        with server.client(next(iter(server.users))) as client:
+            assert client.exec_command('echo ok')[1].read().strip() == b'ok'
+            with client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 1)) as channel:
+                with listener.accept()[0] as destination:
+                    destination.settimeout(10)
+                    channel.sendall(b'forward')
+                    assert destination.recv(7) == b'forward'
+                    destination.sendall(b'response')
+                    channel.settimeout(10)
+                    assert channel.recv(8) == b'response'
+            assert client.exec_command('echo after')[1].read().strip() == b'after'
+    assert len(commands) == 2
+
+
+def test_forwarding_maps_are_per_handler(monkeypatch):
+    from mockssh import server as implementation
+    connections = [socket.socket(), socket.socket()]
+    monkeypatch.setattr(socket, 'create_connection', lambda *args, **kwargs: connections.pop(0))
+    first = implementation.Handler.__new__(implementation.Handler)
+    second = implementation.Handler.__new__(implementation.Handler)
+    try:
+        assert first.check_channel_direct_tcpip_request(1, None, ('localhost', 80)) == paramiko.OPEN_SUCCEEDED
+        assert second.check_channel_direct_tcpip_request(1, None, ('localhost', 80)) == paramiko.OPEN_SUCCEEDED
+        assert first.forward_sockets is not second.forward_sockets
+        assert first.forward_sockets[1] is not second.forward_sockets[1]
+        assert implementation.Handler.forward_sockets is None
+    finally:
+        for handler in [first, second]:
+            for connection in (handler.forward_sockets or {}).values():
+                connection.close()
+
+
+def test_forwarding_socket_owned_before_delayed_thread_start(monkeypatch):
+    from types import SimpleNamespace
+    from mockssh import server as implementation
+    destination = socket.socket()
+    handler = implementation.Handler.__new__(implementation.Handler)
+    handler.forward_sockets = {1: destination}
+    handler.command_queues = {}
+    accepted = iter([SimpleNamespace(get_id=lambda: 1), None])
+    handler.transport = SimpleNamespace(start_server=lambda **kwargs: None,
+                                        accept=lambda: next(accepted), close=lambda: None)
+    started = []
+
+    class DelayedThread:
+        def __init__(self, target, args):
+            self.target, self.args = target, args
+
+        def start(self):
+            started.append(self)
+
+    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=DelayedThread, RLock=threading.RLock))
+    handler.forward = lambda channel, connection: pytest.fail('must replace before late execution')
+    try:
+        handler.run()
+        assert destination.fileno() >= 0
+        assert not handler.forward_sockets
+        handler.forward = lambda channel, connection: None
+        started[0].args[0].close = lambda: None
+        started[0].target(*started[0].args)
+        assert destination.fileno() == -1
+    finally:
+        destination.close()
+
+
+@pytest.mark.parametrize('stage', ['construct', 'start'])
+def test_forwarding_thread_failure_releases_socket(monkeypatch, stage):
+    from types import SimpleNamespace
+    from mockssh import server as implementation
+    destination = socket.socket()
+    closed = []
+    channel = SimpleNamespace(get_id=lambda: 1, close=lambda: closed.append(True))
+    accepted = iter([channel, None])
+    handler = implementation.Handler.__new__(implementation.Handler)
+    handler.command_queues = {}
+    handler.forward_sockets = {1: destination}
+    handler.transport = SimpleNamespace(start_server=lambda **kwargs: None,
+                                        accept=lambda: next(accepted), close=lambda: None)
+
+    class FailedThread:
+        def __init__(self, **kwargs):
+            if stage == 'construct':
+                raise RuntimeError('thread unavailable')
+
+        def start(self):
+            raise RuntimeError('thread unavailable')
+
+    monkeypatch.setattr(implementation, 'threading', SimpleNamespace(Thread=FailedThread, RLock=threading.RLock))
+    try:
+        with pytest.raises(RuntimeError, match='thread unavailable'):
+            handler.run()
+        assert destination.fileno() == -1
+        assert closed == [True]
+    finally:
+        destination.close()
