@@ -171,6 +171,20 @@ def test_buffered_handle_is_flushed(server, hello_file: str, monkeypatch):
                 assert local.read() == b"Jello world"
 
 
+def test_append_and_read_with_own_file(server, hello_file: str, monkeypatch):
+    # Paramiko's own read() and write() would return the wrong part
+    def open_file(path, flags):
+        return mockssh.sftp.SFTPHandle(open(hello_file, "a+b"), flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        with client.open_sftp().open(hello_file, "a+") as f:
+            f.seek(0)
+            assert f.read(3) == b"hel"
+            f.write(b"!")
+            f.seek(4)
+            assert f.read(3) == b"o w"
+
+
 class InMemory:
     """A file-like object that can't seek, with a write() as written in tests."""
 
