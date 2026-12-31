@@ -71,3 +71,39 @@ def test_forwarding_client_disconnect_closes_destination(server):
             client.close()
             assert destination.recv(1) == b''
         channel.close()
+
+
+def test_forwarding_slow_reader(server):
+    import time
+    payload = b'output' * (1024 * 1024)
+    errors = []
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+
+        def target():
+            try:
+                with listener.accept()[0] as destination:
+                    destination.settimeout(15)
+                    destination.sendall(payload)
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        with server.client(next(iter(server.users))) as client:
+            with client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 12345)) as channel:
+                channel.settimeout(15)
+                channel.shutdown_write()
+                time.sleep(1)
+                received = bytearray()
+                while True:
+                    chunk = channel.recv(65536)
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                assert bytes(received) == payload
+        worker.join(15)
+        assert not worker.is_alive()
+        assert not errors

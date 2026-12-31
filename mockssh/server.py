@@ -206,7 +206,15 @@ class Handler(paramiko.ServerInterface):
                         continue
                     if not data:
                         break
-                    target.sendall(data)
+                    pending = memoryview(data)
+                    while pending and self.transport.is_active() and not channel.closed:
+                        try:
+                            sent = target.send(pending)
+                        except socket.timeout:
+                            continue
+                        if not sent:
+                            return
+                        pending = pending[sent:]
             except (OSError, EOFError):
                 pass
             finally:
