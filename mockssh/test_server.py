@@ -113,6 +113,13 @@ def test_add_user(server: Server, user_key_path: str):
         assert codecs.decode(stdout.read().strip(), "utf8") == "42"
 
 
+def test_key_type_is_optional(user_key_path: str):
+    # mypy checks this call too: key_type must stay optional in the types.
+    with Server({"user": {"type": "key", "private_key_path": user_key_path}}) as s:
+        with s.client("user") as c:
+            assert isinstance(c, paramiko.SSHClient)
+
+
 def test_add_user_dss_unsupported(server: Server, user_key_path: str, monkeypatch: MonkeyPatch):
     monkeypatch.delattr(paramiko, "DSSKey", raising=False)
     with raises(NotImplementedError, match="DSS keys are not supported"):

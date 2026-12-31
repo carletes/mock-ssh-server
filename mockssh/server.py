@@ -24,10 +24,15 @@ class PasswordCredential(TypedDict):
     password: str
 
 
-class KeyCredential(TypedDict):
+# typing.NotRequired needs Python 3.11, so the optional key is in a subclass.
+class _RequiredKeyCredential(TypedDict):
     type: Literal["key"]
     private_key_path: str
+
+
+class KeyCredential(_RequiredKeyCredential, total=False):
     key_type: str
+
 
 SERVER_KEY_PATH = os.path.join(os.path.dirname(__file__), "server-key")
 
