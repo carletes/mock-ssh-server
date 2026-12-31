@@ -1,3 +1,4 @@
+import os
 import socket
 import sys
 import threading
@@ -5,18 +6,15 @@ import selectors
 
 
 class Stream:
-    def __init__(self, fd, read, write, flush, on_eof=None):
+    def __init__(self, fd, read, write, flush):
         self.fd = fd
         self.read = read
         self.write = write
         self.flush = flush
-        self.on_eof = on_eof
 
     def transfer(self):
         data = self.read()
         if not data:
-            if self.on_eof is not None:
-                self.on_eof()
             return data
         self.write(data)
         self.flush()
@@ -26,6 +24,53 @@ class Stream:
         while True:
             if not self.transfer():
                 return
+
+
+class SelectorStdinStream:
+    """Copies SSH input to the command's stdin without ever blocking on it.
+
+    Waits either for input or, while some of it is still unwritten, for room
+    in the stdin pipe, so the caller stays free to read the command's output.
+    """
+
+    def __init__(self, selector, channel, stdin, buffer_size):
+        self.selector = selector
+        self.channel = channel
+        self.stdin = stdin
+        self.buffer_size = buffer_size
+        self.pending = b""
+        os.set_blocking(stdin.fileno(), False)
+        self.watch(channel, selectors.EVENT_READ)
+
+    def watch(self, fd, event):
+        self.fd = fd
+        self.selector.register(fd, event, data=self)
+
+    def transfer(self):
+        if not self.pending:
+            self.pending = self.channel.recv(self.buffer_size)
+            if not self.pending:
+                self.stdin.close()
+                return False
+            self.selector.unregister(self.channel)
+            self.watch(self.stdin, selectors.EVENT_WRITE)
+            return True
+
+        try:
+            written = os.write(self.stdin.fileno(), self.pending)
+        except BlockingIOError:
+            return True
+        except BrokenPipeError:
+            # The command stopped reading, but may still be running.
+            return False
+        self.pending = self.pending[written:]
+        if not self.pending:
+            self.selector.unregister(self.stdin)
+            self.watch(self.channel, selectors.EVENT_READ)
+        return True
+
+    def drain(self):
+        """Discard leftover input: the command has exited."""
 
 
 class StreamTransfer:
@@ -41,8 +86,7 @@ class StreamTransfer:
 
     def ssh_to_process(self, channel, process_stream):
         return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
-                      process_stream.write, process_stream.flush,
-                      on_eof=process_stream.close)
+                      process_stream.write, process_stream.flush)
 
     def process_to_ssh(self, process_stream, write_func):
         return Stream(process_stream,
@@ -57,7 +101,9 @@ class StreamTransfer:
 
     def _run_with_selectors(self):
         with selectors.DefaultSelector() as selector:
-            for stream in self.streams:
+            SelectorStdinStream(selector, self.streams[0].fd,
+                                self.process.stdin, self.BUFFER_SIZE)
+            for stream in self.streams[1:]:
                 selector.register(stream.fd, selectors.EVENT_READ, data=stream)
 
             self.transfer(selector)
