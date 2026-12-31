@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import re
@@ -87,6 +88,15 @@ def set_attributes(file, attrs, path=None):
     return paramiko.SFTP_OK
 
 
+def can_seek(file) -> bool:
+    """Whether file can seek, as real files do."""
+    seekable = getattr(file, "seekable", None)
+    if seekable is None:
+        return callable(getattr(file, "seek", None))
+    # A mock would return something else than True
+    return callable(seekable) and seekable() is True
+
+
 class SFTPHandle(paramiko.SFTPHandle):
 
     log = logging.getLogger(__name__)
@@ -94,8 +104,9 @@ class SFTPHandle(paramiko.SFTPHandle):
     def __init__(self, file_obj, flags=0, path=None):
         super(SFTPHandle, self).__init__(flags)
         self.file_obj = file_obj
-        self.flags = flags
-        self.path = path
+        # Not "flags" and "path", which subclasses may use for themselves
+        self._open_flags = flags
+        self._local_path = path
 
     @property
     def readfile(self):
@@ -106,19 +117,31 @@ class SFTPHandle(paramiko.SFTPHandle):
         return self.file_obj
 
     # Paramiko's read() and write() remember the position, but lose track of it
-    # when data is appended.
+    # when data is appended. They are still used for objects that can't seek,
+    # which handles written for 0.9.1 may have.
     @returns_sftp_error
     def read(self, offset, length):
-        self.file_obj.seek(offset)
-        return self.file_obj.read(length)
+        readfile = self.readfile
+        if not can_seek(readfile):
+            return super(SFTPHandle, self).read(offset, length)
+        readfile.seek(offset)
+        return readfile.read(length)
 
     @returns_sftp_error
     def write(self, offset, data):
-        if not self.flags & os.O_APPEND:
-            self.file_obj.seek(offset)
-        while data:
-            # An unbuffered file may write only a part
-            data = data[self.file_obj.write(data):]
+        writefile = self.writefile
+        if not can_seek(writefile):
+            return super(SFTPHandle, self).write(offset, data)
+        if not self._open_flags & os.O_APPEND:
+            writefile.seek(offset)
+        if isinstance(writefile, io.FileIO):
+            while data:
+                # An unbuffered file may write only a part. The write() of a
+                # subclass may return None.
+                data = data[writefile.write(data) or len(data):]
+        else:
+            writefile.write(data)
+            writefile.flush()
         return paramiko.SFTP_OK
 
     def stat(self):
@@ -127,7 +150,7 @@ class SFTPHandle(paramiko.SFTPHandle):
 
     @returns_sftp_error
     def chattr(self, attrs):
-        return set_attributes(self.file_obj.fileno(), attrs, self.path)
+        return set_attributes(self.file_obj.fileno(), attrs, self._local_path)
 
 
 class SFTPServerInterface(paramiko.SFTPServerInterface):

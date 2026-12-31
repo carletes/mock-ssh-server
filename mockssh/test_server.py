@@ -1,8 +1,12 @@
 import codecs
+import copy
 import errno
+import logging
+import os
 import platform
 import selectors
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -60,6 +64,246 @@ def test_exec_quoted_non_ascii_path(server: Server, tmp_path: Path):
         assert stdout.read().decode("ascii").strip() == ascii(["two words", "\u00e9"])
         assert stderr.read() == b""
         assert stdout.channel.recv_exit_status() == 0
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32",
+                                reason="Windows needs commands as text")
+
+
+@posix_only
+def test_command_that_is_not_utf8(server: Server, tmp_path: Path):
+    target = os.fsencode(tmp_path) + b"/caf\xe9"
+    try:
+        os.close(os.open(target, os.O_CREAT))
+    except OSError:
+        pytest.skip("the file system only takes UTF-8 names")
+    os.remove(target)
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, stderr = c.exec_command(b"echo hi > '" + target + b"'",  # type: ignore[arg-type]
+                                           timeout=30)
+        assert stdout.read() + stderr.read() == b""
+        assert stdout.channel.recv_exit_status() == 0
+    assert os.listdir(os.fsencode(tmp_path)) == [b"caf\xe9"]
+
+
+@posix_only
+def test_popen_gets_bytes(server: Server, monkeypatch: MonkeyPatch,
+                          caplog: pytest.LogCaptureFixture):
+    # Tests of other projects replace Popen to fake a command
+    caplog.set_level(logging.DEBUG, "mockssh.server")
+
+    def fake(command, **kwargs):
+        return subprocess.Popen(b"echo faked: " + command, **kwargs)
+
+    monkeypatch.setattr(mockssh.server, "subprocess",
+                        SimpleNamespace(Popen=fake, PIPE=subprocess.PIPE))
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("deploy", timeout=30)
+        assert stdout.read() == b"faked: deploy\n"
+    assert "Executing b'deploy'" in caplog.text
+
+
+def test_command_as_text(server: Server, monkeypatch: MonkeyPatch,
+                         caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG, "mockssh.server")
+
+    class TextHandler(Handler):
+        def check_channel_exec_request(self, channel, command):
+            return super().check_channel_exec_request(channel, command.decode())
+
+    monkeypatch.setattr(server, "handler_cls", TextHandler)
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("echo text", timeout=30)
+        assert stdout.read().strip() == b"text"
+        assert stdout.channel.recv_exit_status() == 0
+    assert "Executing echo text" in caplog.text
+
+
+def test_own_check_channel_request(server: Server, monkeypatch: MonkeyPatch):
+    class OwnCheck(Handler):
+        def check_channel_request(self, kind, chanid):
+            return paramiko.OPEN_SUCCEEDED
+
+    monkeypatch.setattr(server, "handler_cls", OwnCheck)
+    with server.client(list(server.users)[0]) as c:
+        for i in range(5):
+            _, stdout, _ = c.exec_command(f"echo {i}", timeout=30)
+            assert int(stdout.read()) == i
+
+
+def test_no_port_unless_running(user_key_path: str):
+    server = Server({"user": user_key_path})
+    assert not hasattr(server, "port")
+    with raises(AttributeError, match="Server not running"):
+        server.client("user")
+    with server:
+        assert server.port > 0
+    assert not hasattr(server, "port")
+
+
+def test_users_are_added_by_add_user(user_key_path: str):
+    added = []
+
+    class OwnServer(Server):
+        def add_user(self, uid, private_key_path, keytype="ssh-rsa"):
+            added.append(uid)
+            super().add_user(uid, private_key_path, keytype)
+
+    server = OwnServer({
+        "user": user_key_path,
+        # Unknown to subclasses written for 0.9.1
+        "other": {"type": "password", "password": "secret"},
+    })
+    assert added == ["user"]
+    assert list(server.users) == ["user", "other"]
+
+
+def test_add_user_that_writes_users(user_key_path: str):
+    # As add_user() of 0.9.1 did
+    class OwnServer(Server):
+        def add_user(self, uid, private_key_path, keytype="ssh-rsa"):
+            key = paramiko.RSAKey.from_private_key_file(private_key_path)
+            self._users[uid] = (private_key_path, key)
+
+    with OwnServer({"user": user_key_path}) as server:
+        server.add_user("later", user_key_path)
+        assert list(server.users) == ["user", "later"]
+        for uid in server.users:
+            server.client(uid).close()
+
+
+def test_users_mapping(user_key_path: str):
+    server = Server({
+        "key": user_key_path,
+        "password": {"type": "password", "password": "secret"},
+    })
+    path, key = server._users["key"]
+    assert path == user_key_path
+    assert dict(server._users) == {"key": (path, key)}
+    assert "password" not in server._users
+
+    # A copy is a snapshot
+    for copied in server._users.copy(), copy.copy(server._users):
+        copied.clear()
+        assert "key" in server._users
+
+    # For handlers that check something other than a key
+    server._users["other"] = (None, None)
+    assert server._users["other"] == (None, None)
+    del server._users["key"]
+    assert list(server.users) == ["password", "other"]
+    with raises(KeyError):
+        del server._users["password"]
+
+    server._users = {"new": (path, key)}
+    assert list(server.users) == ["new"]
+    with server:
+        server.client("new").close()
+
+
+def test_add_user_while_users_are_read(user_key_path: str):
+    server = Server({"a": user_key_path, "b": user_key_path})
+
+    user_data = server._userdata["a"]
+
+    class SlowUserData:
+        # Stands for another thread that adds a user at this moment
+        @property
+        def credential_type(self):
+            server._userdata.setdefault("c", user_data)
+            return "key"
+
+    server._userdata["a"] = SlowUserData()  # type: ignore[assignment]
+    assert list(server._users) == ["a", "b"]
+
+
+def test_own_check_channel_request_and_handle_client(server: Server,
+                                                     monkeypatch: MonkeyPatch):
+    class OwnHandler(Handler):
+        def check_channel_request(self, kind, chanid):
+            return paramiko.OPEN_SUCCEEDED
+
+        def handle_client(self, channel):
+            command = self.command_queues[channel.chanid].get(timeout=30)
+            channel.sendall(b"faked: " + command)
+            channel.send_exit_status(0)
+            channel.close()
+
+    monkeypatch.setattr(server, "handler_cls", OwnHandler)
+    with server.client(list(server.users)[0]) as c:
+        for i in range(5):
+            _, stdout, _ = c.exec_command(f"{i}", timeout=30)
+            assert stdout.read() == f"faked: {i}".encode()
+
+
+def test_popen_without_context_manager(server: Server, monkeypatch: MonkeyPatch):
+    processes = []
+
+    class FakeProcess:
+        def __init__(self, *args, **kwargs):
+            self.process = subprocess.Popen(*args, **kwargs)
+            self.returncode = None
+            self.stdin = self.process.stdin
+            self.stdout = self.process.stdout
+            self.stderr = self.process.stderr
+            processes.append(self)
+
+        def poll(self):
+            self.returncode = self.process.poll()
+            return self.returncode
+
+        def wait(self):
+            self.returncode = self.process.wait()
+
+    monkeypatch.setattr(mockssh.server, "subprocess",
+                        SimpleNamespace(Popen=FakeProcess, PIPE=subprocess.PIPE))
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, _ = c.exec_command("echo hi", timeout=30)
+        assert stdout.read().strip() == b"hi"
+        assert stdout.channel.recv_exit_status() == 0
+    assert len(processes) == 1
+    processes[0].stdout.close()
+    processes[0].stderr.close()
+
+
+def test_subclass_with_own_lock(user_key_path: str):
+    class LockedServer(Server):
+        def __init__(self, users):
+            super().__init__(users)
+            self._lock = threading.Lock()
+
+        def stop(self):
+            with self._lock:
+                self.__exit__()
+
+    server = LockedServer({"user": user_key_path})
+    server.__enter__()
+    server.client("user").close()
+    stopper = threading.Thread(target=server.stop, daemon=True)
+    stopper.start()
+    stopper.join(timeout=10)
+    assert not stopper.is_alive()
+
+
+def test_copy_keeps_slots(user_key_path: str):
+    class SlotServer(Server):
+        __slots__ = ("name",)
+        name: str
+
+    server = SlotServer({"user": user_key_path})
+    server.name = "node1"
+    for copied in copy.copy(server), copy.deepcopy(server):
+        assert copied.name == "node1"
+        with copied:
+            copied.client("user").close()
+
+
+def test_deepcopy(user_key_path: str):
+    copied = copy.deepcopy(Server({}))
+    copied.add_user("user", user_key_path)
+    with copied as server, server.client("user") as c:
+        _, stdout, _ = c.exec_command("echo 42", timeout=30)
+        assert int(stdout.read()) == 42
 
 
 @pytest.mark.skipif(sys.platform != "win32",
