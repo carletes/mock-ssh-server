@@ -680,6 +680,48 @@ def test_line_is_sent_in_one_piece(server, monkeypatch, tmp_path):
     assert [n for n in sent if n] == [size]
 
 
+@pytest.mark.parametrize('name', ['BUFFER_SIZE', 'OUTPUT_BUFFER_SIZE'])
+def test_buffer_size_of_subclass(server, monkeypatch, name):
+    sizes = []
+
+    class Small(StreamTransfer):
+        def ssh_to_process(self, channel, process_stream):
+            return super().ssh_to_process(self.record(channel), process_stream)
+
+        def record(self, channel):
+            def recv(size):
+                sizes.append(size)
+                return channel.recv(size)
+            return SimpleNamespace(recv=recv)
+
+    monkeypatch.setattr(Small, name, 7)
+    pieces = []
+
+    class Recording(Small):
+        def __init__(self, ssh_channel, process):
+            sendall = ssh_channel.sendall
+
+            def record(data):
+                pieces.append(len(data))
+                sendall(data)
+
+            ssh_channel.sendall = record
+            super().__init__(ssh_channel, process)
+
+    monkeypatch.setattr(server, 'handler_cls', own_handler(Recording))
+    with server.client(first_user(server)) as client:
+        stdin, stdout, _ = client.exec_command(_cat_command(), timeout=10)
+        stdin.write(b'x' * 20 + b'\n')
+        stdin.channel.shutdown_write()
+        assert stdout.read() == b'x' * 20 + b'\n'
+    # As in 0.9.1, BUFFER_SIZE is only for input
+    if name == 'BUFFER_SIZE':
+        assert max(sizes) == 7
+    else:
+        assert max(pieces) == 7
+        assert max(sizes) == 1024
+
+
 def test_input_written_to_process_stdin(server, monkeypatch, tmp_path):
     # In 0.9.1 this was the object that ssh_to_process() gets
     size = 1000000

@@ -214,15 +214,15 @@ class StreamTransfer:
         return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
                       process_stream.write, process_stream.flush)
 
-    @staticmethod
-    def process_to_ssh(process_stream, write_func):
+    @classmethod
+    def process_to_ssh(cls, process_stream, write_func):
         if hasattr(process_stream, "read1"):
             def read():
-                return process_stream.read1(StreamTransfer.OUTPUT_BUFFER_SIZE)
+                return process_stream.read1(cls.OUTPUT_BUFFER_SIZE)
         elif isinstance(process_stream, io.RawIOBase):
             # From a handler that starts the command with unbuffered pipes
             def read():
-                return process_stream.read(StreamTransfer.OUTPUT_BUFFER_SIZE)
+                return process_stream.read(cls.OUTPUT_BUFFER_SIZE)
         else:
             # Text pipes
             read = process_stream.readline
