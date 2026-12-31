@@ -296,22 +296,36 @@ def test_accepted_socket_is_blocking(server: Server, monkeypatch: MonkeyPatch):
         assert received.get(timeout=5) == b"x"
 
 
-def test_start_twice_closes_first_socket(user_key_path: str):
-    server = Server({"user": user_key_path}).__enter__()
+def test_start_twice_closes_first_socket(user_key_path: str, monkeypatch: MonkeyPatch):
+    server = Server({"user": user_key_path})
+    run, second_started = server._run, threading.Event()
+
+    def run_late(sock):
+        second_started.wait(timeout=5)
+        run(sock)
+
+    monkeypatch.setattr(server, "_run", run_late)
+    server.__enter__()
     first, thread = server._socket, server._thread
     assert first is not None and thread is not None
     with server:
+        second_started.set()
         thread.join(timeout=5)
         assert first.fileno() == -1
         server.client("user").close()
 
 
-def test_selector_error_does_not_escape(user_key_path: str, monkeypatch: MonkeyPatch):
+def test_selector_error_is_logged(user_key_path: str, monkeypatch: MonkeyPatch,
+                                  caplog: pytest.LogCaptureFixture):
     def too_many_files():
         raise OSError(errno.EMFILE, "Too many open files")
 
     monkeypatch.setattr(selectors, "DefaultSelector", too_many_files)
-    Server({"user": user_key_path})._run()
+    server = Server({"user": user_key_path})
+    with socket.socket() as sock:
+        server._socket = sock
+        server._run(sock)
+    assert "Too many open files" in caplog.text
 
 
 def test_stop_before_thread_runs(user_key_path: str, monkeypatch: MonkeyPatch):
@@ -323,7 +337,9 @@ def test_stop_before_thread_runs(user_key_path: str, monkeypatch: MonkeyPatch):
 
     monkeypatch.setattr(selectors, "DefaultSelector", create_selector)
     # As in a thread that only starts to run after __exit__()
-    Server({"user": user_key_path})._run()
+    sock = socket.socket()
+    sock.close()
+    Server({"user": user_key_path})._run(sock)
     # A closed selector has no map
     assert [selector.get_map() for selector in created] == [None]
 

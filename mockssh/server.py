@@ -294,13 +294,12 @@ class Server(object):
         s.listen(5)
         # accept() must not wait while it holds the lock
         s.setblocking(False)
-        self._thread = t = threading.Thread(target=self._run)
+        self._thread = t = threading.Thread(target=self._run, args=(s,))
         t.daemon = True
         t.start()
         return self
 
-    def _run(self):
-        sock = self._socket
+    def _run(self, sock):
         try:
             selector = selectors.DefaultSelector()
             try:
@@ -310,6 +309,8 @@ class Server(object):
                 selector.close()
                 raise
         except (OSError, ValueError):
+            if self._socket is sock:
+                self.log.error("Unable to accept clients", exc_info=True)
             return
         while self._socket is sock and sock.fileno() > 0:
             self.log.debug("Waiting for incoming connections ...")
