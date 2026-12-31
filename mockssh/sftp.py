@@ -1,5 +1,7 @@
 import logging
 import os
+import re
+import sys
 from errno import EACCES, EDQUOT, ENOENT, ENOTDIR, EPERM, EROFS
 
 import paramiko
@@ -32,6 +34,19 @@ class SFTPHandle(paramiko.SFTPHandle):
 
 
 LOG = logging.getLogger(__name__)
+
+ERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def local_path(path: str) -> str:
+    """Turn /C:/dir into C:/dir on Windows.
+
+    OpenSSH clients only treat a path as absolute if it starts with a slash.
+    """
+    if sys.platform == "win32" and re.match(r"/[A-Za-z]:([/\\]|$)", path):
+        # A drive without a slash would mean its current directory
+        return path[1:] if len(path) > 3 else path[1:] + "/"
+    return path
 
 
 def returns_sftp_error(func: Callable) -> Callable:
@@ -69,8 +84,19 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
     def session_ended(self):
         pass
 
+    def canonicalize(self, path):
+        if sys.platform == "win32" and path.startswith(("/", "\\")):
+            # Since Python 3.13 this path is not absolute for os.path.isabs(),
+            # and Paramiko would make it a network path by adding a slash.
+            local = local_path(path)
+            normalized = os.path.normpath(local).replace("\\", "/")
+            # Keep the OpenSSH form of a drive path
+            return normalized if local == path else "/" + normalized
+        return super(SFTPServerInterface, self).canonicalize(path)
+
     @returns_sftp_error
     def open(self, path, flags, attr):
+        path = local_path(path)
         # Without O_BINARY, Windows removes a trailing Ctrl-Z from files opened
         # for reading and writing.
         fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
@@ -87,25 +113,34 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def stat(self, path):
+        path = local_path(path)
         st = os.stat(path)
         return paramiko.SFTPAttributes.from_stat(st, path)
 
     @returns_sftp_error
     def lstat(self, path):
+        path = local_path(path)
         st = os.lstat(path)
         return paramiko.SFTPAttributes.from_stat(st, path)
 
     @returns_sftp_error
     def symlink(self, src, dest):
+        src, dest = local_path(src), local_path(dest)
+        if sys.platform == "win32":
+            # Windows can't follow a link to a relative path with slashes
+            src = src.replace("/", "\\")
         try:
             os.symlink(src, dest)
         except OSError as e:
+            if getattr(e, "winerror", None) == ERROR_PRIVILEGE_NOT_HELD:
+                return paramiko.SFTP_PERMISSION_DENIED
             return SFTPServer.convert_errno(e.errno)
 
         return paramiko.SFTP_OK
 
     @returns_sftp_error
     def remove(self, path):
+        path = local_path(path)
         try:
             os.remove(path)
         except OSError as e:
@@ -115,6 +150,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def mkdir(self, path, attrs):
+        path = local_path(path)
         mode = getattr(attrs, 'st_mode', 0o777)
         try:
             os.mkdir(path, mode)
@@ -125,6 +161,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def rmdir(self, path):
+        path = local_path(path)
         try:
             os.rmdir(path)
         except OSError as e:
@@ -134,6 +171,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def chattr(self, path, attrs):
+        path = local_path(path)
         # Windows has no os.chown. Check first, so that a request which also
         # sets the mode is not partly applied.
         if attrs.st_uid is not None and not hasattr(os, "chown"):
@@ -155,6 +193,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def rename(self, src, dst):
+        src, dst = local_path(src), local_path(dst)
         try:
             os.rename(src, dst)
         except OSError as e:
@@ -165,6 +204,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
     @returns_sftp_error
     def list_folder(self, path):
         """Looks up folder contents of `path.`"""
+        path = local_path(path)
         # Inspired by https://github.com/rspivak/sftpserver/blob/0.3/src/sftpserver/stub_sftp.py#L70
         try:
             folder_contents = []

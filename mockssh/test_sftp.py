@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import sys
@@ -43,9 +44,22 @@ def test_open_keeps_trailing_ctrl_z(sftp_client: SFTPClient, tmp_dir: str, mode:
         assert f.read() == b"abc\x1a"
 
 
-@pytest.mark.skipif(sys.platform == "win32",
-                     reason="Symlinks require SeCreateSymbolicLinkPrivilege on Windows")
-def test_symlink(sftp_client: SFTPClient, tmp_dir: str):
+windows_only = pytest.mark.skipif(sys.platform != "win32",
+                                  reason="tests Windows behaviour")
+
+
+@fixture
+def symlinks(tmp_path):
+    """Skips the test if this user may not create symlinks."""
+    try:
+        os.symlink("target", tmp_path / "link")
+    except OSError as e:
+        if getattr(e, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows requires a privilege to create symlinks")
+
+
+def test_symlink(symlinks, sftp_client: SFTPClient, tmp_dir: str):
     foo = os.path.join(tmp_dir, "foo")
     bar = os.path.join(tmp_dir, "bar")
 
@@ -54,9 +68,30 @@ def test_symlink(sftp_client: SFTPClient, tmp_dir: str):
     assert os.path.islink(bar)
 
 
-@pytest.mark.skipif(sys.platform == "win32",
-                     reason="Symlinks require SeCreateSymbolicLinkPrivilege on Windows")
-def test_lstat(sftp_client: SFTPClient, tmp_dir: str):
+def test_symlink_relative_target(symlinks, sftp_client: SFTPClient, tmp_dir: str):
+    os.mkdir(os.path.join(tmp_dir, "dir"))
+    with open(os.path.join(tmp_dir, "dir", "foo"), "w") as f:
+        f.write("foo")
+    link = os.path.join(tmp_dir, "link")
+
+    sftp_client.symlink("dir/foo", link)
+
+    with open(link) as f:
+        assert f.read() == "foo"
+
+
+@windows_only
+def test_symlink_without_privilege(sftp_client: SFTPClient, tmp_dir: str, monkeypatch):
+    def symlink(src, dst):
+        raise OSError(errno.EINVAL, "A required privilege is not held by the client",
+                      src, 1314, dst)
+
+    monkeypatch.setattr(os, "symlink", symlink)
+    with raises(PermissionError):
+        sftp_client.symlink("foo", os.path.join(tmp_dir, "bar"))
+
+
+def test_lstat(symlinks, sftp_client: SFTPClient, tmp_dir: str):
     foo = os.path.join(tmp_dir, "foo")
     bar = os.path.join(tmp_dir, "bar")
 
@@ -150,7 +185,7 @@ def test_chown_unsupported_keeps_mode(no_os_chown, sftp_client: SFTPClient, tmp_
     attrs.st_uid = attrs.st_gid = 0
     # SFTPClient has no public method that sends the mode and owner together.
     with raises(IOError):
-        sftp_client._request(CMD_SETSTAT, test_file, attrs)
+        sftp_client._request(CMD_SETSTAT, test_file, attrs)  # type: ignore[attr-defined]
 
     assert os.stat(test_file).st_mode == mode_before
 
@@ -171,6 +206,108 @@ def test_rename(sftp_client: SFTPClient, tmp_dir: str):
     sftp_client.rename(test_file, renamed_test_file)
     assert os.path.exists(renamed_test_file)
     assert not os.path.exists(test_file)
+
+
+@windows_only
+def test_rename_onto_existing_file(sftp_client: SFTPClient, tmp_dir: str):
+    # An error in the SFTP draft, too. POSIX systems overwrite the file.
+    foo, bar = os.path.join(tmp_dir, "foo"), os.path.join(tmp_dir, "bar")
+    for name in (foo, bar):
+        with open(name, "w") as f:
+            f.write(name)
+
+    with raises(OSError, match="Failure"):
+        sftp_client.rename(foo, bar)
+
+    for name in (foo, bar):
+        with open(name) as f:
+            assert f.read() == name
+
+
+@windows_only
+def test_remove_read_only_file(sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    open(test_file, "w").close()
+    sftp_client.chmod(test_file, 0o400)
+    with raises(PermissionError):
+        sftp_client.remove(test_file)
+
+    sftp_client.chmod(test_file, 0o600)
+    sftp_client.remove(test_file)
+    assert not os.path.exists(test_file)
+
+
+@windows_only
+def test_remove_or_rename_open_file(sftp_client: SFTPClient, tmp_dir: str):
+    test_file = os.path.join(tmp_dir, "foo")
+    open(test_file, "w").close()
+    with sftp_client.open(test_file):
+        with raises(PermissionError):
+            sftp_client.remove(test_file)
+        with raises(PermissionError):
+            sftp_client.rename(test_file, test_file + "2")
+
+    sftp_client.remove(test_file)
+    assert not os.path.exists(test_file)
+
+
+def test_normalize(sftp_client: SFTPClient):
+    assert sftp_client.normalize("/") == "/"
+    assert sftp_client.normalize("/foo/../bar") == "/bar"
+    assert sftp_client.normalize("foo") == "/foo"
+
+
+def test_chdir_to_root(sftp_client: SFTPClient):
+    sftp_client.chdir("/")
+    assert sftp_client.getcwd() == "/"
+    assert sftp_client.stat(".").st_mode == os.stat("/").st_mode
+
+
+@windows_only
+@pytest.mark.parametrize("path, expected", [
+    ("C:\\foo\\..\\bar", "C:/bar"),
+    ("C:/foo/../bar", "C:/bar"),
+    ("C:/foo/../../bar", "C:/bar"),
+    ("C:/..", "C:/"),
+    ("/C:/foo/../bar", "/C:/bar"),
+    # ".." must not leave the drive
+    ("/C:/foo/../../bar", "/C:/bar"),
+    ("/C:/..", "/C:/"),
+    ("/C:/", "/C:/"),
+    ("/C:", "/C:/"),
+])
+def test_normalize_drive_path(sftp_client: SFTPClient, path: str, expected: str):
+    assert sftp_client.normalize(path) == expected
+    assert sftp_client.normalize(expected) == expected
+
+
+@windows_only
+@pytest.mark.parametrize("prefix", ["", "/"], ids=["plain", "openssh"])
+def test_drive_path(symlinks, sftp_client: SFTPClient, tmp_dir: str, prefix: str):
+    root = prefix + tmp_dir.replace("\\", "/")
+    sftp_client.mkdir(root + "/dir")
+    sftp_client.chdir(root + "/dir")
+    sftp_client.put(__file__, "foo", confirm=True)
+    sftp_client.chdir(None)
+    sftp_client.chmod(root + "/dir/foo", 0o600)
+    sftp_client.rename(root + "/dir/foo", root + "/dir/bar")
+    assert files_equal(os.path.join(tmp_dir, "dir", "bar"), __file__)
+    sftp_client.symlink(root + "/dir/bar", root + "/link")
+    assert files_equal(os.path.join(tmp_dir, "link"), __file__)
+    assert sftp_client.lstat(root + "/link").st_mode != sftp_client.stat(root + "/link").st_mode
+    sftp_client.remove(root + "/link")
+    assert sftp_client.listdir(root + "/dir") == ["bar"]
+    sftp_client.remove(root + "/dir/bar")
+    sftp_client.rmdir(root + "/dir")
+    assert sftp_client.listdir(root) == []
+
+
+@windows_only
+def test_drive_root(sftp_client: SFTPClient):
+    drive = os.path.splitdrive(os.path.abspath(os.sep))[0]
+    expected = sorted(os.listdir(drive + "/"))
+    for path in (drive + "/", "/" + drive + "/", "/" + drive):
+        assert sorted(sftp_client.listdir(path)) == expected
 
 
 @fixture(params=[("listdir_attr", "/"),
