@@ -167,7 +167,12 @@ class Handler(paramiko.ServerInterface):
                 StreamTransfer(channel, p).run()
                 if p.returncode is None:
                     p.wait()
-                channel.send_exit_status(p.returncode)
+                status = p.returncode
+                if status < 0:
+                    # Ended by a signal (POSIX only). Report it as shells do:
+                    # Paramiko clients ignore "exit-signal" messages.
+                    status = 128 - status
+                channel.send_exit_status(status)
         except Exception:
             self.log.error("Error handling client (channel: %s)", channel,
                            exc_info=True)

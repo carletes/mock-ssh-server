@@ -71,6 +71,18 @@ def test_large_exit_code(server: Server, code: int, status: int):
         assert stdout.channel.recv_exit_status() == status
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="Windows has no signals that end a command")
+@pytest.mark.parametrize("signal, status", [("TERM", 143), ("KILL", 137)])
+def test_exit_status_after_signal(server: Server, signal: str, status: int):
+    with server.client(list(server.users)[0]) as c:
+        _, stdout, stderr = c.exec_command(
+            f"echo out; echo err >&2; kill -{signal} $$", timeout=30)
+        assert stdout.read() == b"out\n"
+        assert stderr.read() == b"err\n"
+        assert stdout.channel.recv_exit_status() == status
+
+
 def test_ssh_failed_commands(server: Server):
     is_windows = sys.platform == "win32"
 
