@@ -4,7 +4,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 
+import paramiko
 import pytest
 from pytest import fixture, raises
 from paramiko.sftp import CMD_FSETSTAT, CMD_SETSTAT
@@ -352,6 +355,36 @@ def test_scp(scp, tmp_dir: str, options, direction: str):
         st = os.stat(copied)
         assert st.st_mtime == 2000
         assert stat.S_IMODE(st.st_mode) == 0o640
+
+
+def test_no_exit_status_on_closed_channel(server, monkeypatch):
+    start_subsystem = paramiko.SFTPServer.start_subsystem
+    finish_subsystem = paramiko.SFTPServer.finish_subsystem
+    finished = threading.Event()
+    closed = []
+    statuses = []
+
+    def start_and_wait_for_close(self, name, transport, channel):
+        start_subsystem(self, name, transport, channel)
+        deadline = time.monotonic() + 30
+        while not channel.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        closed.append(channel.closed)
+
+    def finish(self):
+        finish_subsystem(self)
+        finished.set()
+
+    monkeypatch.setattr(paramiko.SFTPServer, "start_subsystem", start_and_wait_for_close)
+    monkeypatch.setattr(paramiko.SFTPServer, "finish_subsystem", finish)
+    monkeypatch.setattr(paramiko.Channel, "send_exit_status",
+                        lambda self, status: statuses.append(status))
+
+    with server.client("sample-user") as c:
+        c.open_sftp().close()
+        assert finished.wait(timeout=40)
+    assert closed == [True]
+    assert statuses == []
 
 
 def test_handle_stat(sftp_client: SFTPClient, tmp_dir: str):

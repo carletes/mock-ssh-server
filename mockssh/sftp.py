@@ -252,5 +252,7 @@ class SFTPServer(paramiko.SFTPServer):
 
     def start_subsystem(self, name, transport, channel):
         super(SFTPServer, self).start_subsystem(name, transport, channel)
-        # Without an exit status, scp fails after copying the files
-        channel.send_exit_status(0)
+        # Without an exit status, scp fails after copying the files. On a closed
+        # channel it breaks the protocol, and clients may drop the connection.
+        if not channel.closed:
+            channel.send_exit_status(0)
