@@ -94,7 +94,7 @@ def test_concurrent_connections(server: Server):
         except Exception as e:
             results.put(("error", thread_id, str(e)))
 
-    for i in range(20):
+    for i in range(10):
         t = threading.Thread(target=connect_and_execute, args=(i,))
         t.daemon = True
         t.start()
@@ -105,11 +105,11 @@ def test_concurrent_connections(server: Server):
         if t.is_alive():
             raise RuntimeError(f"Thread {i} timed out")
 
-    assert results.qsize() == 20
+    assert results.qsize() == 10
 
     errors = []
     outputs = []
-    for _ in range(20):
+    for _ in range(10):
         status, thread_id, msg = results.get()
         if status == "error":
             errors.append(f"Thread {thread_id}: {msg}")

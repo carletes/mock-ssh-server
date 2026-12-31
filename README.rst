@@ -59,7 +59,8 @@ Windows
 
 * Commands run in ``cmd.exe``. Only the first line of a command with several
   lines is run.
-* Command output is in the console's code page, which may not be UTF-8.
+* Command output may not be UTF-8. ``cmd.exe``'s own commands use the console's
+  code page; other programs may use another encoding.
 * A command that starts a background process with ``start /b`` only ends once
   that process has ended.
 * Over SFTP, files that are read-only or open can't be removed, and a file
