@@ -78,7 +78,9 @@ as SSH channel-open failures. Remote forwarding (``tcpip-forward``) is unsupport
 
 Connecting to a slow destination can delay other channels on the same SSH
 connection by up to five seconds. Open forwards can continue after the server
-context exits, until the client disconnects.
+context exits, until the client disconnects. Received upload data is drained
+after disconnect; a destination that makes no write progress for five seconds
+is abandoned so the forwarding thread can exit.
 
 Windows
 -------

@@ -234,3 +234,40 @@ def test_forwarding_early_response_survives_failed_upload(server):
                 channel.close()
                 worker.join(10)
                 assert not worker.is_alive()
+
+
+def test_forwarding_disconnected_stalled_upload_stops_handler(server):
+    import time
+    from mockssh.server import Handler
+    finished = threading.Event()
+
+    class TrackingHandler(Handler):
+        def forward(self, channel, destination):
+            destination.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            try:
+                super().forward(channel, destination)
+            finally:
+                finished.set()
+
+    server.handler_cls = TrackingHandler
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        with server.client(next(iter(server.users))) as client:
+            channel = client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 1))
+            with listener.accept()[0]:
+                def upload():
+                    try:
+                        channel.sendall(b'x' * 8000000)
+                    except (OSError, EOFError):
+                        pass
+
+                worker = threading.Thread(target=upload, daemon=True)
+                worker.start()
+                time.sleep(1)
+                client.close()
+                assert finished.wait(10)
+                worker.join(5)
+                assert not worker.is_alive()

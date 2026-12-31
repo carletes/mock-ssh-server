@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from queue import Queue
 
 import paramiko
@@ -275,9 +276,13 @@ class Handler(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
     def forward(self, channel, destination):
-        def send(target, data, stopped):
+        def send(target, data, stopped, drain=False):
+            last_progress = time.monotonic()
             pending = memoryview(data)
             while pending and not stopped():
+                if (drain and (channel.closed or not self.transport.is_active())
+                        and time.monotonic() - last_progress >= 5):
+                    raise EOFError
                 try:
                     sent = target.send(pending)
                 except socket.timeout:
@@ -285,6 +290,7 @@ class Handler(paramiko.ServerInterface):
                 if not sent:
                     raise EOFError
                 pending = pending[sent:]
+                last_progress = time.monotonic()
 
         def to_destination():
             try:
@@ -295,7 +301,7 @@ class Handler(paramiko.ServerInterface):
                         continue
                     if not data:
                         break
-                    send(destination, data, lambda: False)
+                    send(destination, data, lambda: False, drain=True)
                 destination.shutdown(socket.SHUT_WR)
             except (OSError, EOFError):
                 pass
