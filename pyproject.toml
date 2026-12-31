@@ -44,6 +44,7 @@ dev = [
 ]
 
 [tool.setuptools]
+packages = ["mockssh"]
 zip-safe = false
 
 [tool.setuptools.package-data]
