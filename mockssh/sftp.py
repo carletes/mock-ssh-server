@@ -94,6 +94,7 @@ class SFTPHandle(paramiko.SFTPHandle):
     def __init__(self, file_obj, flags=0, path=None):
         super(SFTPHandle, self).__init__(flags)
         self.file_obj = file_obj
+        self.flags = flags
         self.path = path
 
     @property
@@ -103,6 +104,22 @@ class SFTPHandle(paramiko.SFTPHandle):
     @property
     def writefile(self):
         return self.file_obj
+
+    # Paramiko's read() and write() remember the position, but lose track of it
+    # when data is appended.
+    @returns_sftp_error
+    def read(self, offset, length):
+        self.file_obj.seek(offset)
+        return self.file_obj.read(length)
+
+    @returns_sftp_error
+    def write(self, offset, data):
+        if not self.flags & os.O_APPEND:
+            self.file_obj.seek(offset)
+        while data:
+            # An unbuffered file may write only a part
+            data = data[self.file_obj.write(data):]
+        return paramiko.SFTP_OK
 
     def stat(self):
         st = os.fstat(self.file_obj.fileno())
@@ -143,15 +160,22 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
         # for reading and writing.
         fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
         self.log.debug("open(%s): fd: %d", path, fd)
-        if flags & (os.O_WRONLY | os.O_RDWR):
+        if flags & os.O_RDWR:
+            mode = "r+"
+        elif flags & os.O_WRONLY:
             mode = "w"
-        elif flags & (os.O_APPEND):
-            mode = "a"
         else:
             mode = "r"
         mode += "b"
         self.log.debug("open(%s): Mode: %s", path, mode)
-        return SFTPHandle(os.fdopen(fd, mode), flags, os.path.abspath(path))
+        try:
+            # With a buffer, a read could return data that has changed since
+            file_obj = os.fdopen(fd, mode, buffering=0)
+        except Exception:
+            # For example, path is a folder
+            os.close(fd)
+            raise
+        return SFTPHandle(file_obj, flags, os.path.abspath(path))
 
     @returns_sftp_error
     def stat(self, path):
@@ -234,7 +258,14 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
         try:
             folder_contents = []
             for f in os.listdir(path):
-                attr = paramiko.SFTPAttributes.from_stat(os.stat(os.path.join(path, f)))
+                try:
+                    # Like OpenSSH, describe links and not their targets, which
+                    # may not exist.
+                    st = os.lstat(os.path.join(path, f))
+                except FileNotFoundError:
+                    # Removed since listdir()
+                    continue
+                attr = paramiko.SFTPAttributes.from_stat(st)
                 attr.filename = f
                 folder_contents.append(attr)
             return folder_contents
