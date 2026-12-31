@@ -1,3 +1,4 @@
+import errno
 import random
 import string
 import sys
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import mockssh.server as server_module
+import mockssh.streaming as streaming_module
 
 from mockssh.server import Server
 
@@ -141,6 +143,14 @@ def test_unterminated_output_before_stdin_eof(server, child_processes, tmp_path,
         assert output.read() == b'done'
         assert (stdout if stderr_output else stderr).read() == b''
         assert stdout.channel.recv_exit_status() == 0
+
+
+def wait_for_child(child_processes, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not child_processes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert child_processes, 'the server did not start the command'
+    return child_processes[0]
 
 
 def assert_threads_end(allowed, timeout=3):
@@ -306,7 +316,40 @@ def test_disconnect_after_stdin_closed_does_not_use_cpu(server, child_processes)
         stdin, stdout, stderr = client.exec_command(
             'exec <&- >&- 2>&-; sleep 1', timeout=10)
         stdin.write(b'x' * 1024 * 1024)
+        # The client could otherwise disconnect before the command starts
+        child = wait_for_child(child_processes)
     cpu_start = time.process_time()
-    child_processes[0].wait(timeout=10)
+    child.wait(timeout=10)
     assert time.process_time() - cpu_start < 0.5
+    assert_threads_end(threads)
+
+
+class UnstartableThread:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+def raise_too_many_files(*args, **kwargs):
+    raise OSError(errno.EMFILE, 'Too many open files')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='tests the POSIX path')
+@pytest.mark.parametrize('name, replacement', [
+    ('PipeWriter', raise_too_many_files),
+    ('threading', SimpleNamespace(Event=threading.Event,
+                                  Thread=UnstartableThread)),
+    ('selectors', SimpleNamespace(DefaultSelector=raise_too_many_files)),
+], ids=['writer', 'thread', 'selector'])
+def test_server_error_ends_command_waiting_for_input(
+        server, child_processes, monkeypatch, name, replacement):
+    monkeypatch.setattr(streaming_module, name, replacement)
+    threads = set(threading.enumerate())
+    with server.client(first_user(server)) as client:
+        # Keep stdin open: only the server can end the command
+        stdin, stdout, stderr = client.exec_command('cat', timeout=5)
+        assert stdout.read() == b''
+        assert wait_for_child(child_processes).wait(timeout=5) == 0
     assert_threads_end(threads)

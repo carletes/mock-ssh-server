@@ -112,16 +112,20 @@ class StreamTransfer:
         # output to a client that is itself still sending input. The channel
         # must stay out of the selector: its fileno() creates a pipe that
         # Paramiko can write to after closing it if another thread is reading.
+        channel = self.streams[0].fd
+        stdin = self.process.stdin
         stop = threading.Event()
-        # The thread now owns stdin, so Popen must not close it as well.
-        stdin, self.process.stdin = self.process.stdin, None
-        writer = PipeWriter(stdin, stop, self.POLL_INTERVAL)
-        # Ends at EOF, or when the channel is closed after the command exits.
-        threading.Thread(target=copy_input,
-                         args=(self.streams[0].fd, writer.write, stdin.close,
-                               self.BUFFER_SIZE),
-                         daemon=True).start()
         try:
+            writer = PipeWriter(stdin, stop, self.POLL_INTERVAL)
+            # Ends at EOF, or when the channel is closed after the command
+            # exits.
+            threading.Thread(target=copy_input,
+                             args=(channel, writer.write, stdin.close,
+                                   self.BUFFER_SIZE),
+                             daemon=True).start()
+            # The thread now owns stdin, so Popen must not close it as well.
+            self.process.stdin = None
+
             with selectors.DefaultSelector() as selector:
                 for stream in self.streams[1:]:
                     selector.register(stream.fd, selectors.EVENT_READ,
@@ -130,6 +134,12 @@ class StreamTransfer:
                 self.transfer(selector)
                 stop.set()
                 self.drain(selector)
+        except Exception:
+            # Popen waits for the command, which may be waiting for EOF. This
+            # makes the thread close stdin. If the thread never started, Popen
+            # still has stdin and closes it.
+            channel.close()
+            raise
         finally:
             stop.set()
 
