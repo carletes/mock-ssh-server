@@ -202,6 +202,10 @@ class _CommandQueue(Queue):
     the client that the command was accepted.
     """
 
+    # There is a limit, because a subclass may wait for the command to start
+    # before it accepts it. Without one, both would wait forever.
+    REPLY_TIMEOUT = 2
+
     def __init__(self):
         super().__init__()
         # Held while Paramiko handles a request and sends the reply. Reentrant,
@@ -210,8 +214,9 @@ class _CommandQueue(Queue):
 
     def get(self, block=True, timeout=None):
         command = super().get(block, timeout)
-        with self.replying:
-            return command
+        if self.replying.acquire(timeout=self.REPLY_TIMEOUT):
+            self.replying.release()
+        return command
 
 
 class Handler(paramiko.ServerInterface):

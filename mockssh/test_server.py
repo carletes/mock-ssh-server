@@ -22,7 +22,7 @@ from pytest import raises
 
 import mockssh
 from _pytest.monkeypatch import MonkeyPatch
-from mockssh.server import Handler, Server
+from mockssh.server import Handler, Server, _CommandQueue
 from mockssh.streaming import StreamTransfer
 
 
@@ -424,6 +424,33 @@ def test_reply_comes_before_quick_command(server: Server, monkeypatch: MonkeyPat
         _, stdout, _ = c.exec_command("echo abc", timeout=10)
         assert stdout.read().split() == [b"abc"]
         assert stdout.channel.recv_exit_status() == 0
+
+
+def test_request_that_waits_for_command(server: Server, monkeypatch: MonkeyPatch):
+    class WaitingHandler(Handler):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.started = threading.Event()
+
+        def check_channel_exec_request(self, channel, command):
+            super().check_channel_exec_request(channel, command)
+            return self.started.wait(timeout=5)
+
+        def handle_client(self, channel):
+            command = self.command_queues[channel.chanid].get(block=True)
+            self.started.set()
+            # Time for the reply, which is not held back for this command
+            time.sleep(0.5)
+            channel.sendall(command[-3:])
+            channel.send_exit_status(3)
+            channel.close()
+
+    monkeypatch.setattr(_CommandQueue, "REPLY_TIMEOUT", 0.1)
+    monkeypatch.setattr(server, "handler_cls", WaitingHandler)
+    with server.client("sample-user") as c:
+        _, stdout, _ = c.exec_command("echo abc", timeout=10)
+        assert stdout.read() == b"abc"
+        assert stdout.channel.recv_exit_status() == 3
 
 
 def test_ssh_failed_commands(server: Server):
