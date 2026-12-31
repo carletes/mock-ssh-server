@@ -29,42 +29,83 @@ class Stream:
                 return
 
 
-def copy_input(stream, close):
+def copy_input(stream, channel, close):
     """Pass on SSH input until EOF or until the channel is closed.
 
-    Once stream.write() returns False the rest is read and discarded. Otherwise
-    a client that sends all its input before reading any output could wait
-    forever for room in the SSH window.
+    Input that can't be written is read and discarded. Otherwise a client that
+    sends all its input before reading any output could wait forever for room in
+    the SSH window.
     """
-    writing = True
     try:
-        while True:
-            data = stream.read()
-            if not data:
-                return
-            if writing:
-                # Only False counts, as a write() of a subclass may return None
-                if stream.write(data) is False:
-                    writing = False
-                    close()
-                else:
-                    stream.flush()
+        try:
+            stream.drain()
+        except (OSError, ValueError):
+            # From a stream of a subclass. Our own writer raises no errors.
+            close()
+            while channel.recv(StreamTransfer.BUFFER_SIZE):
+                pass
     except (OSError, EOFError, paramiko.SSHException):
         pass  # The client disconnected
     finally:
         close()
 
 
-class PipeWriter:
+class InputPipe:
+    """Takes the place of a command's stdin, which it owns from then on.
+
+    The input thread writes to it. Handlers written for 0.9.1 may also use it,
+    as process.stdin, for example to close it.
+    """
+
+    def __init__(self, stdin):
+        self.stdin = stdin
+        self.stop = threading.Event()
+        # Held to write and to close. Otherwise a write could use a descriptor
+        # that already belongs to another file.
+        self.writing = threading.Lock()
+        try:
+            # What a handler has written before
+            stdin.flush()
+        except OSError:
+            pass  # The command won't read it
+
+    def encode(self, data):
+        """Return data as bytes, as a handler may use text pipes."""
+        if isinstance(data, str):
+            return data.encode(getattr(self.stdin, "encoding", None) or "utf-8")
+        return data
+
+    @property
+    def closed(self):
+        return self.stdin.closed
+
+    def fileno(self):
+        return self.stdin.fileno()
+
+    def flush(self):
+        pass  # Nothing is buffered
+
+    def close(self):
+        """Close stdin, or let a write that is still blocked do it."""
+        self.stop.set()
+        if self.writing.acquire(timeout=0.1):
+            try:
+                self.stdin.close()
+            except OSError:
+                pass  # It is closed anyway
+            finally:
+                self.writing.release()
+
+
+class PipeWriter(InputPipe):
     """Writes to a command's stdin, giving up when `stop` is set.
 
     A plain blocking write could wait forever if the command exits while
     a background process it started still holds the pipe open.
     """
 
-    def __init__(self, stdin, stop, poll_interval):
-        self.stdin = stdin
-        self.stop = stop
+    def __init__(self, stdin, poll_interval):
+        super().__init__(stdin)
         self.poll_ms = poll_interval * 1000
         os.set_blocking(stdin.fileno(), False)
         self.poller = select.poll()
@@ -72,43 +113,45 @@ class PipeWriter:
 
     def write(self, data):
         """Write all of data. Return False if the command won't read it."""
-        while data and not self.stop.is_set():
-            try:
-                data = data[os.write(self.stdin.fileno(), data):]
-            except BlockingIOError:
-                self.poller.poll(self.poll_ms)
-            except OSError:
-                return False
-        return not data
+        data = self.encode(data)
+        while data:
+            with self.writing:
+                if self.stop.is_set():
+                    break
+                try:
+                    data = data[os.write(self.stdin.fileno(), data):]
+                    continue
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    break
+            self.poller.poll(self.poll_ms)
+        else:
+            return True
+        self.close()
+        return False
 
-    def flush(self):
-        pass
 
-
-class BlockingPipeWriter:
+class BlockingPipeWriter(InputPipe):
     """Writes to a command's stdin on Windows, where pipes have no poll().
 
     A blocked write ends when the command exits, unless a background process
     it started still holds the pipe open. cancel() ends the write then.
     """
 
-    def __init__(self, stdin):
-        self.stdin = stdin
-        self.stop = threading.Event()
-        self.writing = threading.Lock()
-
     def write(self, data):
         """Write all of data. Return False if the command won't read it."""
+        data = self.encode(data)
         with self.writing:
             while data and not self.stop.is_set():
                 try:
                     data = data[os.write(self.stdin.fileno(), data):]
                 except OSError:
-                    return False
-            return not data
-
-    def flush(self):
-        pass
+                    break
+        if data or self.stop.is_set():
+            # Also if close() gave up waiting for this
+            self.close()
+        return not data
 
     def cancel(self, thread):
         """End the write that `thread` may be blocked in, and prevent others."""
@@ -154,12 +197,19 @@ class StreamTransfer:
     def __init__(self, ssh_channel, process):
         self.process = process
         self.channel = ssh_channel
+        if sys.platform == "win32":
+            self._input_pipe = BlockingPipeWriter(process.stdin)
+        else:
+            self._input_pipe = PipeWriter(process.stdin, self.POLL_INTERVAL)
+        process.stdin = self._input_pipe
         self.streams = [
-            self.process_to_ssh(self.process.stdout, ssh_channel.sendall),
-            self.process_to_ssh(self.process.stderr, ssh_channel.sendall_stderr),
+            self.ssh_to_process(ssh_channel, process.stdin),
+            self.process_to_ssh(process.stdout, ssh_channel.sendall),
+            self.process_to_ssh(process.stderr, ssh_channel.sendall_stderr),
         ]
 
-    # Existing subclasses override or call the next two methods
+    # Subclasses written for 0.9.1 override or call the methods below, and may
+    # have their own run() that uses self.streams.
     def ssh_to_process(self, channel, process_stream):
         return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
                       process_stream.write, process_stream.flush)
@@ -169,8 +219,12 @@ class StreamTransfer:
         if hasattr(process_stream, "read1"):
             def read():
                 return process_stream.read1(StreamTransfer.OUTPUT_BUFFER_SIZE)
+        elif isinstance(process_stream, io.RawIOBase):
+            # From a handler that starts the command with unbuffered pipes
+            def read():
+                return process_stream.read(StreamTransfer.OUTPUT_BUFFER_SIZE)
         else:
-            # A handler may start the command with unbuffered or text pipes
+            # Text pipes
             read = process_stream.readline
         return Stream(process_stream, read, write_func)
 
@@ -180,21 +234,17 @@ class StreamTransfer:
         else:
             self._run_with_selectors()
 
-    def start_input(self, writer):
-        """Pass SSH input to writer in a new thread, which then owns stdin.
+    def start_input(self):
+        """Pass SSH input to the command in a new thread.
 
         The thread ends at EOF, or when the channel is closed after the command
         exits.
         """
         thread = threading.Thread(target=copy_input,
-                                  args=(self.ssh_to_process(self.channel,
-                                                            writer),
-                                        self.process.stdin.close),
+                                  args=(self.streams[0], self.channel,
+                                        self._input_pipe.close),
                                   daemon=True)
         thread.start()
-        # The thread now owns stdin, so Popen must not close it as well. Not
-        # None, because existing handlers call process.stdin.close().
-        self.process.stdin = io.BytesIO()
         return thread
 
     def _run_with_selectors(self):
@@ -202,34 +252,31 @@ class StreamTransfer:
         # output to a client that is itself still sending input. The channel
         # must stay out of the selector: its fileno() creates a pipe that
         # Paramiko can write to after closing it if another thread is reading.
-        stop = threading.Event()
         try:
-            writer = PipeWriter(self.process.stdin, stop, self.POLL_INTERVAL)
-            self.start_input(writer)
+            self.start_input()
 
             with selectors.DefaultSelector() as selector:
-                for stream in self.streams:
+                for stream in self.streams[1:]:
                     selector.register(stream.fd, selectors.EVENT_READ,
                                       data=stream)
 
                 self.transfer(selector)
-                stop.set()
+                self._input_pipe.stop.set()
                 self.drain(selector)
         except Exception:
             # Popen waits for the command, which may be waiting for EOF. This
             # makes the thread close stdin. If the thread never started, Popen
-            # still has stdin and closes it.
+            # closes it.
             self.channel.close()
             raise
         finally:
-            stop.set()
+            self._input_pipe.stop.set()
 
     def _run_with_threads(self):
         # Never set a timeout on the channel: it would also apply to sending,
         # and so end the output of a command whose client reads slowly.
-        stdout, stderr = self.streams
+        stdout, stderr = self.streams[1:]
         errors = []
-        writer = BlockingPipeWriter(self.process.stdin)
         input_thread = None
 
         def send_output(stream):
@@ -243,7 +290,7 @@ class StreamTransfer:
                 self.close_channel()
 
         try:
-            input_thread = self.start_input(writer)
+            input_thread = self.start_input()
             stdout_thread = threading.Thread(target=send_output,
                                              args=(stdout,), daemon=True)
             stdout_thread.start()
@@ -256,7 +303,7 @@ class StreamTransfer:
             raise
         finally:
             if input_thread is not None:
-                writer.cancel(input_thread)
+                self._input_pipe.cancel(input_thread)
 
         if errors:
             raise errors[0]
@@ -282,5 +329,5 @@ class StreamTransfer:
                     selector.unregister(stream.fd)
 
     def drain(self, selector):
-        for stream in self.ready_streams(selector, 0):
+        for stream in self.ready_streams(selector):
             stream.drain()
