@@ -5,14 +5,19 @@ import selectors
 
 
 class Stream:
-    def __init__(self, fd, read, write, flush):
+    def __init__(self, fd, read, write, flush, on_eof=None):
         self.fd = fd
         self.read = read
         self.write = write
         self.flush = flush
+        self.on_eof = on_eof
 
     def transfer(self):
         data = self.read()
+        if not data:
+            if self.on_eof is not None:
+                self.on_eof()
+            return data
         self.write(data)
         self.flush()
         return data
@@ -35,11 +40,14 @@ class StreamTransfer:
         ]
 
     def ssh_to_process(self, channel, process_stream):
-        return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE), process_stream.write, process_stream.flush)
+        return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
+                      process_stream.write, process_stream.flush,
+                      on_eof=process_stream.close)
 
-    @staticmethod
-    def process_to_ssh(process_stream, write_func):
-        return Stream(process_stream, process_stream.readline, write_func, lambda: None)
+    def process_to_ssh(self, process_stream, write_func):
+        return Stream(process_stream,
+                      lambda: process_stream.read1(self.BUFFER_SIZE),
+                      write_func, lambda: None)
 
     def run(self):
         if sys.platform == "win32":
@@ -119,7 +127,8 @@ class StreamTransfer:
     def transfer(self, selector):
         while self.process.poll() is None:
             for stream in self.ready_streams(selector):
-                stream.transfer()
+                if not stream.transfer():
+                    selector.unregister(stream.fd)
 
     def drain(self, selector):
         for stream in self.ready_streams(selector):
