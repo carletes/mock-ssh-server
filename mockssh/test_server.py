@@ -1,5 +1,6 @@
 import codecs
 import platform
+import selectors
 import socket
 import sys
 import threading
@@ -7,6 +8,7 @@ from queue import Queue
 from typing import Tuple
 
 import paramiko
+import pytest
 from pytest import raises
 
 import mockssh
@@ -134,16 +136,18 @@ def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
         Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
 
 
-def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch):
+@pytest.mark.parametrize("error", [ConnectionAbortedError, ConnectionResetError])
+def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch,
+                                   error: type[OSError]):
     aborted: list[bool] = []
 
     class AbortedOnce(socket.socket):
-        """Fails the first accept(), like the BSDs if the client is gone."""
+        """Fails the first accept(), as if the client is already gone."""
 
         def accept(self):
             if not aborted:
                 aborted.append(True)
-                raise ConnectionAbortedError
+                raise error
             return super().accept()
 
     with monkeypatch.context() as m:
@@ -167,7 +171,31 @@ def test_stop_ends_thread_without_error(user_key_path: str, monkeypatch: MonkeyP
         server.client("user").close()
     thread.join(timeout=5)
     assert not thread.is_alive()
-    assert not errors
+    # Other threads may fail because the client left
+    assert not [e for e in errors if e.thread is thread]
+
+
+def test_stop_closes_port(user_key_path: str):
+    with Server({"user": user_key_path}) as server:
+        address = (server.host, server.port)
+        # The server thread now waits for the next client
+        server.client("user").close()
+    with raises(OSError):
+        socket.create_connection(address, timeout=5).close()
+
+
+def test_stop_before_thread_runs(user_key_path: str, monkeypatch: MonkeyPatch):
+    created = []
+
+    def create_selector():
+        created.append(selectors.SelectSelector())
+        return created[-1]
+
+    monkeypatch.setattr(selectors, "DefaultSelector", create_selector)
+    # As in a thread that only starts to run after __exit__()
+    Server({"user": user_key_path})._run()
+    # A closed selector has no map
+    assert [selector.get_map() for selector in created] == [None]
 
 
 def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):
