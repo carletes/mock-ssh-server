@@ -795,8 +795,9 @@ def test_ready_streams_without_timeout(server, monkeypatch):
         assert stdout.channel.recv_exit_status() == 3
 
 
-@pytest.fixture
-def run_of_0_9_1(server, monkeypatch):
+def test_run_of_0_9_1(server, monkeypatch):
+    # Not supported, so its commands get no input. Input that is sent anyway
+    # must not hold up the output, the exit status or the connection.
     if sys.platform == 'win32':
         pytest.skip('0.9.1 did not support Windows')
 
@@ -810,37 +811,17 @@ def run_of_0_9_1(server, monkeypatch):
                 self.drain(selector)
 
     monkeypatch.setattr(server, 'handler_cls', own_handler(Old))
-
-
-def test_run_of_0_9_1(server, run_of_0_9_1):
+    size = 2 * 1024 * 1024
     with server.client(first_user(server)) as client:
-        stdin, stdout, stderr = client.exec_command(
-            'head -n1; echo error >&2; exit 3', timeout=10)
-        stdin.write('typed\n')
-        assert stdout.read() == b'typed\n'
-        assert stderr.read() == b'error\n'
-        assert stdout.channel.recv_exit_status() == 3
-
-
-def test_run_of_0_9_1_with_input_eof(server, run_of_0_9_1):
-    with server.client(first_user(server)) as client:
-        for _ in range(5):
-            stdin, stdout, _ = client.exec_command('cat; exit 3', timeout=10)
-            stdin.write('typed')
-            stdin.channel.shutdown_write()
-            assert stdout.read() == b'typed'
+        for unread in (0, 192 * 1024, 192 * 1024, 0):
+            stdin, stdout, stderr = client.exec_command(
+                f'echo ready; sleep 0.3; head -c {size} /dev/zero; '
+                'echo error >&2; exit 3', timeout=10)
+            assert stdout.readline() == 'ready\n'
+            stdin.write(b'x' * unread)
+            assert len(stdout.read()) == size
+            assert stderr.read() == b'error\n'
             assert stdout.channel.recv_exit_status() == 3
-
-
-def test_run_of_0_9_1_with_unread_input(server, run_of_0_9_1):
-    # The client never sends EOF
-    with server.client(first_user(server)) as client:
-        stdin, stdout, _ = client.exec_command(
-            'echo ready; sleep 0.5; exit 3', timeout=10)
-        assert stdout.readline() == 'ready\n'
-        stdin.write(b'x' * 192 * 1024)
-        assert stdout.read() == b''
-        assert stdout.channel.recv_exit_status() == 3
 
 
 def test_output_without_descriptor():

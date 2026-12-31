@@ -202,14 +202,15 @@ class StreamTransfer:
         else:
             self._input_pipe = PipeWriter(process.stdin, self.POLL_INTERVAL)
         process.stdin = self._input_pipe
+        # Not in self.streams: the channel must stay out of selectors, see
+        # _run_with_selectors()
+        self._input_stream = self.ssh_to_process(ssh_channel, process.stdin)
         self.streams = [
-            self.ssh_to_process(ssh_channel, process.stdin),
             self.process_to_ssh(process.stdout, ssh_channel.sendall),
             self.process_to_ssh(process.stderr, ssh_channel.sendall_stderr),
         ]
 
-    # Subclasses written for 0.9.1 override or call the methods below, and may
-    # have their own run() that uses self.streams.
+    # Subclasses written for 0.9.1 override or call the methods below
     def ssh_to_process(self, channel, process_stream):
         return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
                       process_stream.write, process_stream.flush)
@@ -241,7 +242,7 @@ class StreamTransfer:
         exits.
         """
         thread = threading.Thread(target=copy_input,
-                                  args=(self.streams[0], self.channel,
+                                  args=(self._input_stream, self.channel,
                                         self._input_pipe.close),
                                   daemon=True)
         thread.start()
@@ -256,7 +257,7 @@ class StreamTransfer:
             self.start_input()
 
             with selectors.DefaultSelector() as selector:
-                for stream in self.streams[1:]:
+                for stream in self.streams:
                     selector.register(stream.fd, selectors.EVENT_READ,
                                       data=stream)
 
@@ -275,7 +276,7 @@ class StreamTransfer:
     def _run_with_threads(self):
         # Never set a timeout on the channel: it would also apply to sending,
         # and so end the output of a command whose client reads slowly.
-        stdout, stderr = self.streams[1:]
+        stdout, stderr = self.streams
         errors = []
         input_thread = None
 
@@ -329,12 +330,7 @@ class StreamTransfer:
             for stream in self.ready_streams(selector):
                 if not stream.transfer():
                     selector.unregister(stream.fd)
-                    # Only a run() copied from 0.9.1 registers the input too
-                    if stream.fd is self.channel:
-                        self._input_pipe.close()
 
     def drain(self, selector):
         for stream in self.ready_streams(selector):
-            # The EOF of the input may never come. See transfer().
-            if stream.fd is not self.channel:
-                stream.drain()
+            stream.drain()
