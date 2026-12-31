@@ -1,3 +1,4 @@
+import io
 import os
 import select
 import sys
@@ -8,16 +9,18 @@ import paramiko
 
 
 class Stream:
-    def __init__(self, fd, read, write):
+    def __init__(self, fd, read, write, flush=lambda: None):
         self.fd = fd
         self.read = read
         self.write = write
+        self.flush = flush
 
     def transfer(self):
         data = self.read()
         if not data:
             return data
         self.write(data)
+        self.flush()
         return data
 
     def drain(self):
@@ -26,22 +29,26 @@ class Stream:
                 return
 
 
-def copy_input(channel, write, close, buffer_size):
-    """Pass SSH input to write() until EOF or until the channel is closed.
+def copy_input(stream, close):
+    """Pass on SSH input until EOF or until the channel is closed.
 
-    Once write() returns False the rest is read and discarded. Otherwise a
-    client that sends all its input before reading any output could wait
+    Once stream.write() returns False the rest is read and discarded. Otherwise
+    a client that sends all its input before reading any output could wait
     forever for room in the SSH window.
     """
     writing = True
     try:
         while True:
-            data = channel.recv(buffer_size)
+            data = stream.read()
             if not data:
                 return
-            if writing and not write(data):
-                writing = False
-                close()
+            if writing:
+                # Only False counts, as a write() of a subclass may return None
+                if stream.write(data) is False:
+                    writing = False
+                    close()
+                else:
+                    stream.flush()
     except (OSError, EOFError, paramiko.SSHException):
         pass  # The client disconnected
     finally:
@@ -74,6 +81,9 @@ class PipeWriter:
                 return False
         return not data
 
+    def flush(self):
+        pass
+
 
 class BlockingPipeWriter:
     """Writes to a command's stdin on Windows, where pipes have no poll().
@@ -96,6 +106,9 @@ class BlockingPipeWriter:
                 except OSError:
                     return False
             return not data
+
+    def flush(self):
+        pass
 
     def cancel(self, thread):
         """End the write that `thread` may be blocked in, and prevent others."""
@@ -132,6 +145,9 @@ class BlockingPipeWriter:
 
 class StreamTransfer:
     BUFFER_SIZE = 1024
+    # Output is sent as it arrives. Large enough to pass on most lines in one
+    # piece, for clients that expect a line from one recv().
+    OUTPUT_BUFFER_SIZE = 32768
     # How often to check for process exit while no stream is ready. Reaching
     # EOF on the output streams does not imply that the process has exited.
     POLL_INTERVAL = 0.01
@@ -144,10 +160,20 @@ class StreamTransfer:
             self.process_to_ssh(self.process.stderr, ssh_channel.sendall_stderr),
         ]
 
-    def process_to_ssh(self, process_stream, write_func):
-        return Stream(process_stream,
-                      lambda: process_stream.read1(self.BUFFER_SIZE),
-                      write_func)
+    # Existing subclasses override or call the next two methods
+    def ssh_to_process(self, channel, process_stream):
+        return Stream(channel, lambda: channel.recv(self.BUFFER_SIZE),
+                      process_stream.write, process_stream.flush)
+
+    @staticmethod
+    def process_to_ssh(process_stream, write_func):
+        if hasattr(process_stream, "read1"):
+            def read():
+                return process_stream.read1(StreamTransfer.OUTPUT_BUFFER_SIZE)
+        else:
+            # A handler may start the command with unbuffered or text pipes
+            read = process_stream.readline
+        return Stream(process_stream, read, write_func)
 
     def run(self):
         if sys.platform == "win32":
@@ -155,20 +181,21 @@ class StreamTransfer:
         else:
             self._run_with_selectors()
 
-    def start_input(self, write):
-        """Pass SSH input to write() in a new thread, which then owns stdin.
+    def start_input(self, writer):
+        """Pass SSH input to writer in a new thread, which then owns stdin.
 
         The thread ends at EOF, or when the channel is closed after the command
         exits.
         """
         thread = threading.Thread(target=copy_input,
-                                  args=(self.channel, write,
-                                        self.process.stdin.close,
-                                        self.BUFFER_SIZE),
+                                  args=(self.ssh_to_process(self.channel,
+                                                            writer),
+                                        self.process.stdin.close),
                                   daemon=True)
         thread.start()
-        # The thread now owns stdin, so Popen must not close it as well.
-        self.process.stdin = None
+        # The thread now owns stdin, so Popen must not close it as well. Not
+        # None, because existing handlers call process.stdin.close().
+        self.process.stdin = io.BytesIO()
         return thread
 
     def _run_with_selectors(self):
@@ -179,7 +206,7 @@ class StreamTransfer:
         stop = threading.Event()
         try:
             writer = PipeWriter(self.process.stdin, stop, self.POLL_INTERVAL)
-            self.start_input(writer.write)
+            self.start_input(writer)
 
             with selectors.DefaultSelector() as selector:
                 for stream in self.streams:
@@ -217,7 +244,7 @@ class StreamTransfer:
                 self.close_channel()
 
         try:
-            input_thread = self.start_input(writer.write)
+            input_thread = self.start_input(writer)
             stdout_thread = threading.Thread(target=send_output,
                                              args=(stdout,), daemon=True)
             stdout_thread.start()
@@ -242,7 +269,7 @@ class StreamTransfer:
             pass  # The client disconnected
 
     @staticmethod
-    def ready_streams(selector, timeout):
+    def ready_streams(selector, timeout=0):
         return (key.data for key, _ in selector.select(timeout=timeout))
 
     def transfer(self, selector):
