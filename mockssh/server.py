@@ -371,6 +371,7 @@ class Server(object):
         return self
 
     def _run(self, sock=None):
+        passed_in = sock is not None
         if sock is None:
             # From an __enter__() copied from 0.9.1, for example to choose the
             # port. Its socket blocks, but accept() must not wait here.
@@ -429,7 +430,10 @@ class Server(object):
         # Still open if the server was started again without being stopped.
         # With the lock, __exit__() can't be about to shut this socket down.
         with self._mockssh_socket_lock:
-            sock.close()
+            # After a quick restart, a copied __enter__() can be about to bind
+            # the socket that this thread has taken from self._socket.
+            if passed_in or self._socket is not sock:
+                sock.close()
 
     def __exit__(self, *exc_info) -> None:
         self._thread = None

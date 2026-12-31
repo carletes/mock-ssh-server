@@ -648,12 +648,15 @@ def test_copied_enter(user_key_path: str, monkeypatch: MonkeyPatch, own_exit: bo
             threads.append(server._thread)
         with server:
             threads.append(server._thread)
+            sock = server._socket
+            assert sock is not None
             with server.client("user") as c:
                 _, stdout, _ = c.exec_command(f"echo {i}", timeout=10)
                 assert int(stdout.read()) == i
     for thread in threads:
         thread.join(timeout=5)
         assert not thread.is_alive()
+    assert sock.fileno() == -1
     assert not [e for e in errors if e.thread in threads]
 
 
@@ -671,12 +674,80 @@ def test_copied_enter_can_stop_after_lost_client(user_key_path: str,
     server = CopiedServer({"user": user_key_path}).__enter__()
     thread = server._thread
     time.sleep(0.2)
+    # It still serves
+    assert thread.is_alive()
     stopper = threading.Thread(target=server.__exit__, daemon=True)
     stopper.start()
     stopper.join(timeout=5)
     assert not stopper.is_alive()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("own_exit", [False, True])
+def test_copied_enter_restarted_before_thread_runs(
+        user_key_path: str, monkeypatch: MonkeyPatch, own_exit: bool):
+    errors: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+
+    class CopiedServer(Server):
+        def _run(self, *args):
+            if threading.current_thread() is threads[0]:
+                release.wait(timeout=10)
+            super()._run(*args)
+
+        def __enter__(self):
+            return copied_enter(self)
+
+    if own_exit:
+        monkeypatch.setattr(CopiedServer, "__exit__", copied_exit)
+
+    class SlowBind(socket.socket):
+        def bind(self, address):
+            if threads:
+                # The first thread now finds this socket, not listening yet
+                release.set()
+                threads[0].join(timeout=1)
+            super().bind(address)
+
+    class FirstThread(threading.Thread):
+        def start(self):
+            threads.append(self)
+            super().start()
+
+    server = CopiedServer({"user": user_key_path})
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", SlowBind)
+        m.setattr(threading, "Thread", FirstThread)
+        server.__enter__()
+        first = server._socket
+        server.__exit__()
+        server.__enter__()
+    second = server._socket
+    assert first is not None and second is not None
+    with server.client("user") as c:
+        _, stdout, _ = c.exec_command("echo 42", timeout=10)
+        assert int(stdout.read()) == 42
+    server.__exit__()
+    for thread in threads[:2]:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert second.fileno() == -1
+    if not own_exit or sys.platform == "linux":
+        # Elsewhere the __exit__() of 0.9.1 fails before it closes the socket
+        assert first.fileno() == -1
+    assert not [e for e in errors if e.thread in threads[:2]]
+
+
+def test_copied_enter_stopped_before_thread_runs(user_key_path: str):
+    # As in a thread that only starts to run after __exit__()
+    server = Server({"user": user_key_path})
+    server._run()
+    with server:
+        pass
+    server._run()
 
 
 def test_start_twice_closes_first_socket(user_key_path: str, monkeypatch: MonkeyPatch):
