@@ -1,10 +1,12 @@
 import collections.abc
+import contextlib
 import errno
 import logging
 import os
 import selectors
 import socket
 import subprocess
+import sys
 import threading
 from queue import Queue
 
@@ -132,6 +134,66 @@ class UserData:
         return public_key
 
 
+class _Users(collections.abc.MutableMapping):
+    """The users with keys, as {uid: (private_key_path, public_key)}.
+
+    This is what Server._users was in 0.9.1. Subclasses of Server read it and
+    write to it, so changes go to the user data.
+    """
+
+    def __init__(self, userdata):
+        self._userdata = userdata
+
+    def __getitem__(self, uid):
+        user_data = self._userdata[uid]
+        if user_data.credential_type != "key":
+            raise KeyError(uid)
+        return user_data.private_key_path, user_data.public_key
+
+    def __setitem__(self, uid, value):
+        private_key_path, public_key = value
+        user_data = UserData(private_key_path, public_key=value)
+        # Set here, because UserData would read the file if it is None
+        user_data.public_key = public_key
+        self._userdata[uid] = user_data
+
+    def __delitem__(self, uid):
+        if uid not in self:
+            raise KeyError(uid)
+        del self._userdata[uid]
+
+    def __iter__(self):
+        return iter([uid for uid, user_data in list(self._userdata.items())
+                     if user_data.credential_type == "key"])
+
+    def __len__(self):
+        return len(list(iter(self)))
+
+    def __repr__(self):
+        return repr(dict(self))
+
+    def copy(self):
+        return dict(self)
+
+    __copy__ = copy
+
+
+class _Lock:
+    """A lock that is replaced by a new one when a server is copied."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc_info):
+        self._lock.__exit__(*exc_info)
+
+    def __reduce__(self):
+        return _Lock, ()
+
+
 class Handler(paramiko.ServerInterface):
     log = logging.getLogger(__name__)
 
@@ -152,6 +214,7 @@ class Handler(paramiko.ServerInterface):
                 channel = self.transport.accept()
                 if channel is None:
                     break
+                self.command_queues.setdefault(channel.get_id(), Queue())
                 t = threading.Thread(target=self.handle_client, args=(channel,))
                 t.daemon = True
                 t.start()
@@ -167,18 +230,31 @@ class Handler(paramiko.ServerInterface):
             if destination is not None:
                 self.forward(channel, destination)
                 return
-            command = self.command_queues[channel.get_id()].get(block=True)
+            command = self.command_queues.setdefault(channel.get_id(), Queue()).get(block=True)
+
             self.log.debug("Executing %s", command)
-            if isinstance(command, bytes):
+            # Elsewhere a command need not be valid UTF-8
+            if sys.platform == "win32" and isinstance(command, bytes):
                 command = command.decode("utf-8")
-            with subprocess.Popen(command, shell=True,
-                                  stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE) as p:
+            p = subprocess.Popen(command, shell=True,
+                                 stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+            # Tests may replace Popen by something that is no context manager
+            with (p if hasattr(type(p), "__exit__")
+                  else contextlib.nullcontext()):
                 StreamTransfer(channel, p).run()
                 if p.returncode is None:
                     p.wait()
-                channel.send_exit_status(p.returncode)
+                status = p.returncode
+                if status < 0:
+                    # Ended by a signal (POSIX only). Report it as shells do:
+                    # Paramiko clients ignore "exit-signal" messages.
+                    status = 128 - status
+                # On a closed channel it breaks the protocol, and clients may
+                # drop the connection.
+                if not channel.closed:
+                    channel.send_exit_status(status)
         except Exception:
             self.log.error("Error handling client (channel: %s)", channel,
                            exc_info=True)
@@ -282,7 +358,8 @@ class Handler(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
     def check_channel_exec_request(self, channel, command):
-        self.command_queues[channel.get_id()].put(command)
+        # A subclass may have replaced check_channel_request()
+        self.command_queues.setdefault(channel.get_id(), Queue()).put(command)
         return True
 
     def check_channel_request(self, kind, chanid):
@@ -309,36 +386,29 @@ class Server(object):
 
     def __init__(self, users: Dict[str, str | PasswordCredential | KeyCredential]) -> None:
         self._socket: socket.socket | None = None
+        # Held to accept a client and to close the socket. Otherwise accept()
+        # could use a descriptor that already belongs to another server.
+        # The long name leaves "_lock" to subclasses.
+        self._mockssh_socket_lock = _Lock()
         self._thread: threading.Thread | None = None
         self._userdata = {}
-        self._users_cached = None
         for uid, credential in users.items():
-            user_data = UserData(credential)
-            self._userdata[uid] = user_data
-
+            if isinstance(credential, collections.abc.Mapping):
+                self._userdata[uid] = UserData(credential)
+            else:
+                # Subclasses may override add_user()
+                self.add_user(uid, credential)
 
     @property
     def _users(self):
-        if self._users_cached is None:
-            self._users_cached = {
-                k:(ud.private_key_path, ud.public_key)
-                for k, ud in self._userdata.items() if ud.credential_type == 'key'
-            }
-        return self._users_cached
+        return _Users(self._userdata)
 
     @_users.setter
     def _users(self, value):
         # Questionable, but backwards compatible if someone ever set
         # this directly. Obviously only supports using private keys.
-        self._users_cached = None
         self._userdata = {}
-        for uid, data in value.items():
-            private_key_path, public_key = data
-            self._userdata[uid] = UserData(
-                private_key_path,
-                public_key=public_key
-            )
-
+        self._users.update(value)
 
     def add_user(self, uid: str, private_key_path: str, keytype: str="ssh-rsa") -> None:
         user_data = UserData({
@@ -346,24 +416,32 @@ class Server(object):
             "private_key_path": private_key_path,
             "key_type": keytype,
         })
-        self._users_cached = None # invalidate cache
         self._userdata[uid] = user_data
 
     def __enter__(self) -> "Server":
         self._socket = s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind((self.host, 0))
-        s.listen(5)
-        self._thread = t = threading.Thread(target=self._run)
+        # FreeBSD resets connections that do not fit in the queue
+        s.listen(128)
+        # accept() must not wait while it holds the lock
+        s.setblocking(False)
+        self._thread = t = threading.Thread(target=self._run, args=(s,))
         t.daemon = True
         t.start()
         return self
 
-    def _run(self):
-        sock = self._socket
+    def _run(self, sock):
         try:
             selector = selectors.DefaultSelector()
-            selector.register(sock, selectors.EVENT_READ)
+            try:
+                selector.register(sock, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                # The server was stopped right after it was started
+                selector.close()
+                raise
         except (OSError, ValueError):
+            if self._socket is sock:
+                self.log.error("Unable to accept clients", exc_info=True)
             return
         while self._socket is sock and sock.fileno() > 0:
             self.log.debug("Waiting for incoming connections ...")
@@ -373,15 +451,21 @@ class Server(object):
                 break
             if events:
                 try:
-                    conn, addr = sock.accept()
-                except ConnectionAbortedError:
-                    # FreeBSD reports this when the client is already gone, and
-                    # also once __exit__() has shut the socket down.
+                    with self._mockssh_socket_lock:
+                        if self._socket is not sock:
+                            break
+                        conn, addr = sock.accept()
+                except (BlockingIOError, ConnectionAbortedError,
+                        ConnectionResetError):
+                    # The client is already gone. Which error this gives
+                    # depends on the system.
                     continue
                 except OSError as ex:
                     if ex.errno in (errno.EBADF, errno.EINVAL, 10038, 10022):
                         break
                     raise
+                # Windows and the BSDs copy the non-blocking mode
+                conn.settimeout(socket.getdefaulttimeout())
                 self.log.debug("... got connection %s from %s", conn, addr)
                 handler = self.handler_cls(self, (conn, addr))
                 t = threading.Thread(target=handler.run)
@@ -391,19 +475,26 @@ class Server(object):
             selector.close()
         except (OSError, ValueError):
             pass
-        # On FreeBSD shutdown() fails for a listening socket, and __exit__()
-        # then skips close().
-        sock.close()
+        # Still open if the server was started again without being stopped.
+        # With the lock, __exit__() can't be about to shut this socket down.
+        with self._mockssh_socket_lock:
+            sock.close()
 
     def __exit__(self, *exc_info) -> None:
-        if self._socket is not None:
-            try:
-                self._socket.shutdown(socket.SHUT_RDWR)
-                self._socket.close()
-            except Exception:
-                pass
-        self._socket = None
         self._thread = None
+        with self._mockssh_socket_lock:
+            sock = self._socket
+            self._socket = None
+            if sock is None:
+                return
+            try:
+                # Ends the select() of the server thread on Linux, where
+                # close() alone does not.
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # Windows and the BSDs can't shut down a listening socket
+                pass
+            sock.close()
 
     def client(self, uid):
         ud = self._userdata[uid]
@@ -432,7 +523,7 @@ class Server(object):
     @property
     def port(self) -> int:
         if self._socket is None:
-            raise RuntimeError("Server not running")
+            raise AttributeError("Server not running")
         return self._socket.getsockname()[1]
 
     @property

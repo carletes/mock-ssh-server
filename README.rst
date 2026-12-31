@@ -31,7 +31,7 @@ As a `py.test`_ fixture::
     def test_ssh_session(server):
         for uid in server.users:
             with server.client(uid) as c:
-                _, stdout, _ = c.exec_command("ls /")
+                _, stdout, _ = c.exec_command("echo hello")
                 assert stdout.read()
 
     def test_sftp_session(server):
@@ -52,6 +52,19 @@ User configuration
 * Simple string (backward compatible): ``"username": "/path/to/private/key"``
 * Key-based with explicit type: ``"username": {"type": "key", "private_key_path": "/path/to/key", "key_type": "ssh-rsa"}``
 * Password-based: ``"username": {"type": "password", "password": "mypassword"}``
+
+
+Windows
+-------
+
+* Commands run in ``cmd.exe``. Only the first line of a command with several
+  lines is run.
+* Command output may not be UTF-8. ``cmd.exe``'s own commands use the console's
+  code page; other programs may use another encoding.
+* A command that starts a background process with ``start /b`` only ends once
+  that process has ended.
+* Over SFTP, files that are read-only or open can't be removed, and a file
+  can't be renamed onto an existing one.
 
 
 .. _paramiko: http://www.paramiko.org/
