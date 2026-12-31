@@ -67,5 +67,14 @@ Windows
   can't be renamed onto an existing one.
 
 
+Releasing
+---------
+
+Maintainers publish by creating a GitHub release whose tag matches the
+version in ``pyproject.toml`` (a leading ``v`` is allowed). A full release
+goes to PyPI; a pre-release goes to TestPyPI. For a pre-release, first set
+a version such as ``0.10.0rc1`` in ``pyproject.toml``.
+
+
 .. _paramiko: http://www.paramiko.org/
 .. _py.test:  https://docs.pytest.org/en/stable/
