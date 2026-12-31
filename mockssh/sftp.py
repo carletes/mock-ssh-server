@@ -71,7 +71,9 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
 
     @returns_sftp_error
     def open(self, path, flags, attr):
-        fd = os.open(path, flags)
+        # Without O_BINARY, Windows removes a trailing Ctrl-Z from files opened
+        # for reading and writing.
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
         self.log.debug("open(%s): fd: %d", path, fd)
         if flags & (os.O_WRONLY | os.O_RDWR):
             mode = "w"

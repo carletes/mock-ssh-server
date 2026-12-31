@@ -27,6 +27,20 @@ def test_get(sftp_client: SFTPClient, tmp_dir: str):
     assert files_equal(target_fname, __file__)
 
 
+@pytest.mark.parametrize("mode", ["r", "r+", "a", "a+"])
+def test_open_keeps_trailing_ctrl_z(sftp_client: SFTPClient, tmp_dir: str, mode: str):
+    # In text mode, Windows removes a trailing Ctrl-Z when it opens a file for
+    # reading and writing.
+    test_file = os.path.join(tmp_dir, "foo")
+    with open(test_file, "wb") as f:
+        f.write(b"abc\x1a")
+
+    sftp_client.open(test_file, mode).close()
+
+    with open(test_file, "rb") as f:
+        assert f.read() == b"abc\x1a"
+
+
 @pytest.mark.skipif(sys.platform == "win32",
                      reason="Symlinks require SeCreateSymbolicLinkPrivilege on Windows")
 def test_symlink(sftp_client: SFTPClient, tmp_dir: str):
