@@ -11,6 +11,7 @@ import threading
 from queue import Queue
 
 import paramiko
+from paramiko.common import MSG_CHANNEL_REQUEST
 
 from mockssh import sftp
 from mockssh.streaming import StreamTransfer
@@ -194,6 +195,30 @@ class _Lock:
         return _Lock, ()
 
 
+class _CommandQueue(Queue):
+    """The commands of a channel, held back until the client has its reply.
+
+    A quick command could otherwise close the channel before Paramiko tells
+    the client that the command was accepted.
+    """
+
+    # There is a limit, because a subclass may wait for the command to start
+    # before it accepts it. Without one, both would wait forever.
+    REPLY_TIMEOUT = 2
+
+    def __init__(self):
+        super().__init__()
+        # Held while Paramiko handles a request and sends the reply. Reentrant,
+        # because a subclass may read the queue during the request.
+        self.replying = threading.RLock()
+
+    def get(self, block=True, timeout=None):
+        command = super().get(block, timeout)
+        if self.replying.acquire(timeout=self.REPLY_TIMEOUT):
+            self.replying.release()
+        return command
+
+
 class Handler(paramiko.ServerInterface):
     log = logging.getLogger(__name__)
 
@@ -205,6 +230,25 @@ class Handler(paramiko.ServerInterface):
         self.transport = t = paramiko.Transport(client)
         t.add_server_key(paramiko.RSAKey(filename=SERVER_KEY_PATH))
         t.set_subsystem_handler("sftp", sftp.SFTPServer)
+        self._hold_commands_until_reply()
+
+    def _hold_commands_until_reply(self):
+        # Paramiko has no public way to learn that a reply was sent
+        handlers = getattr(self.transport, "_channel_handler_table", {})
+        handle_request = handlers.get(MSG_CHANNEL_REQUEST)
+        if handle_request is None:
+            return
+
+        def handle_and_reply(channel, message):
+            queue = self.command_queues.setdefault(
+                channel.get_id(), _CommandQueue())
+            # A subclass may have added a queue of its own
+            with getattr(queue, "replying", contextlib.nullcontext()):
+                handle_request(channel, message)
+
+        # A copy, because all transports share the original
+        self.transport._channel_handler_table = {
+            **handlers, MSG_CHANNEL_REQUEST: handle_and_reply}
 
     def run(self):
         self.transport.start_server(server=self)
@@ -214,7 +258,7 @@ class Handler(paramiko.ServerInterface):
                 break
             # For subclasses with their own check_channel_request() and
             # handle_client()
-            self.command_queues.setdefault(channel.get_id(), Queue())
+            self.command_queues.setdefault(channel.get_id(), _CommandQueue())
             t = threading.Thread(target=self.handle_client, args=(channel,))
             t.daemon = True
             t.start()
@@ -224,7 +268,7 @@ class Handler(paramiko.ServerInterface):
             # The channel may be a wrapper of a subclass, which only has what
             # 0.9.1 needed: no get_id() and no "closed"
             command = self.command_queues.setdefault(
-                channel.chanid, Queue()).get(block=True)
+                channel.chanid, _CommandQueue()).get(block=True)
             self.log.debug("Executing %s", command)
             # Elsewhere a command need not be valid UTF-8
             if sys.platform == "win32" and isinstance(command, bytes):
@@ -299,12 +343,13 @@ class Handler(paramiko.ServerInterface):
 
     def check_channel_exec_request(self, channel, command):
         # A subclass may have replaced check_channel_request()
-        self.command_queues.setdefault(channel.get_id(), Queue()).put(command)
+        self.command_queues.setdefault(
+            channel.get_id(), _CommandQueue()).put(command)
         return True
 
     def check_channel_request(self, kind, chanid):
         if kind == "session":
-            self.command_queues.setdefault(chanid, Queue())
+            self.command_queues.setdefault(chanid, _CommandQueue())
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
