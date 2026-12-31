@@ -1,5 +1,6 @@
 import codecs
 import platform
+import socket
 import sys
 import threading
 from queue import Queue
@@ -49,7 +50,7 @@ def test_ssh_failed_commands(server: Server):
             if is_windows:
                 _, _, stderr = c.exec_command("type C:\\Windows\\System32\\config\\SYSTEM")
             else:
-                _, _, stderr = c.exec_command("rm /dev/null")
+                _, _, stderr = c.exec_command("ls /does-not-exist")
             stderr_output = codecs.decode(stderr.read(), "utf8")
             assert stderr_output.strip()
 
@@ -131,6 +132,42 @@ def test_server_dss_unsupported(user_key_path: str, monkeypatch: MonkeyPatch):
     monkeypatch.delattr(paramiko, "DSSKey", raising=False)
     with raises(NotImplementedError, match="DSS keys are not supported"):
         Server({"dss-user": {"type": "key", "private_key_path": user_key_path, "key_type": "ssh-dss"}})
+
+
+def test_client_gone_before_accept(user_key_path: str, monkeypatch: MonkeyPatch):
+    aborted: list[bool] = []
+
+    class AbortedOnce(socket.socket):
+        """Fails the first accept(), like the BSDs if the client is gone."""
+
+        def accept(self):
+            if not aborted:
+                aborted.append(True)
+                raise ConnectionAbortedError
+            return super().accept()
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "socket", AbortedOnce)
+        server = Server({"user": user_key_path}).__enter__()
+    try:
+        with server.client("user") as c:
+            _, stdout, _ = c.exec_command("echo 42")
+            assert stdout.read().strip() == b"42"
+        assert aborted
+    finally:
+        server.__exit__()
+
+
+def test_stop_ends_thread_without_error(user_key_path: str, monkeypatch: MonkeyPatch):
+    errors: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    with Server({"user": user_key_path}) as server:
+        thread = server._thread
+        assert thread is not None
+        server.client("user").close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not errors
 
 
 def test_overwrite_handler(server: Server, monkeypatch: MonkeyPatch):

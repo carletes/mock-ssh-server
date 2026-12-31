@@ -106,6 +106,8 @@ def test_openssh_stdin_eof(server, user_key_path, tmp_path, child_processes):
     result = subprocess.run([
         'ssh', '-F', os.devnull, '-i', str(key), '-p', str(server.port),
         '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        # OpenSSH 10.1 warns when Paramiko lacks post-quantum key exchange
+        '-o', 'LogLevel=ERROR',
         '-o', 'StrictHostKeyChecking=yes',
         '-o', 'UserKnownHostsFile=' + str(known_hosts),
         '-o', 'GlobalKnownHostsFile=' + os.devnull,

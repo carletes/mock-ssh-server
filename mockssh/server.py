@@ -301,7 +301,7 @@ class Server(object):
             selector.register(sock, selectors.EVENT_READ)
         except (OSError, ValueError):
             return
-        while sock.fileno() > 0:
+        while self._socket is sock and sock.fileno() > 0:
             self.log.debug("Waiting for incoming connections ...")
             try:
                 events = selector.select(timeout=1.0)
@@ -310,6 +310,10 @@ class Server(object):
             if events:
                 try:
                     conn, addr = sock.accept()
+                except ConnectionAbortedError:
+                    # FreeBSD reports this when the client is already gone, and
+                    # also once __exit__() has shut the socket down.
+                    continue
                 except OSError as ex:
                     if ex.errno in (errno.EBADF, errno.EINVAL, 10038, 10022):
                         break
@@ -323,6 +327,9 @@ class Server(object):
             selector.close()
         except (OSError, ValueError):
             pass
+        # On FreeBSD shutdown() fails for a listening socket, and __exit__()
+        # then skips close().
+        sock.close()
 
     def __exit__(self, *exc_info) -> None:
         if self._socket is not None:
