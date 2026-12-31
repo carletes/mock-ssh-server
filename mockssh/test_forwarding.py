@@ -137,3 +137,33 @@ def test_forwarding_destination_reset_stops_handler(server):
                 assert channel.recv(1) == b''
                 assert finished.wait(5)
                 assert client.get_transport().is_active()
+
+
+def test_forwarding_destination_half_close_keeps_client_input_open(server):
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        with server.client(next(iter(server.users))) as client:
+            with client.get_transport().open_channel('direct-tcpip', listener.getsockname(), ('127.0.0.1', 12345)) as channel:
+                channel.settimeout(10)
+                with listener.accept()[0] as destination:
+                    destination.settimeout(10)
+                    destination.sendall(b'response')
+                    destination.shutdown(socket.SHUT_WR)
+                    response = bytearray()
+                    while True:
+                        data = channel.recv(4096)
+                        if not data:
+                            break
+                        response.extend(data)
+                    assert bytes(response) == b'response'
+                    channel.sendall(b'input after EOF')
+                    channel.shutdown_write()
+                    received = bytearray()
+                    while True:
+                        data = destination.recv(4096)
+                        if not data:
+                            break
+                        received.extend(data)
+                    assert bytes(received) == b'input after EOF'
