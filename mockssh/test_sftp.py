@@ -172,46 +172,84 @@ def test_buffered_handle_is_flushed(server, hello_file: str, monkeypatch):
 
 
 class InMemory:
-    """A file-like object whose write() returns None."""
+    """A file-like object that can't seek, with a write() as written in tests."""
 
-    def __init__(self, data=b""):
-        self.data, self.position = bytearray(data), 0
+    def __init__(self, data=b"", result=None):
+        self.data, self.position, self.result = bytearray(data), 0, result
 
-    def seek(self, position):
-        self.position = position
+    def tell(self):
+        return self.position
 
     def read(self, length):
-        return bytes(self.data[self.position:self.position + length])
+        data = bytes(self.data[self.position:self.position + length])
+        self.position += len(data)
+        return data
 
     def write(self, data):
-        self.data[self.position:self.position + len(data)] = data
+        self.data += data
+        self.position += len(data)
+        return self.result
 
     def flush(self):
         pass
 
+    def close(self):
+        pass
 
-def test_handle_with_own_files(server, hello_file: str, monkeypatch):
-    source, target = InMemory(b"source"), InMemory()
+
+# 0.9.1 ignored the result. 0 and True must not cause a second write.
+@pytest.mark.parametrize("result", [None, 0, True])
+def test_handle_with_own_files(server, hello_file: str, monkeypatch, result):
+    source, target = InMemory(b"source"), InMemory(result=result)
 
     class OwnFiles(mockssh.sftp.SFTPHandle):
-        readfile = property(lambda self: source)  # type: ignore[assignment]
-        writefile = property(lambda self: target)  # type: ignore[assignment]
+        def __init__(self, file_obj, flags, own_file):
+            super().__init__(file_obj, flags)
+            self.own_file = own_file
+            # Names that used to be free
+            self.flags = "rw"
+            self.path = None
+
+        readfile = property(lambda self: self.own_file)  # type: ignore[assignment]
+        writefile = property(lambda self: self.own_file)  # type: ignore[assignment]
+
+        def close(self):
+            self.file_obj.close()
+            super().close()
 
     def open_file(path, flags):
-        return OwnFiles(open(hello_file, "rb"), flags)
+        own_file = target if flags & os.O_WRONLY else source
+        return OwnFiles(open(hello_file, "rb"), flags, own_file)
 
     with open_with(server, monkeypatch, open_file) as client:
         sftp = client.open_sftp()
         channel = sftp.get_channel()
         assert channel is not None
         channel.settimeout(10)
-        with sftp.open("any", "r+") as f:
-            f.write(b"target")
-            f.seek(0)
+        with sftp.open("any", "w") as f:
+            f.write(b"one")
+            f.write(b"two")
+        with sftp.open("any", "r") as f:
             assert f.read(6) == b"source"
-    assert target.data == b"target"
+    assert target.data == b"onetwo"
     with open(hello_file, "rb") as local:
         assert local.read() == b"hello world"
+
+
+def test_handle_subclass_with_own_flags(server, hello_file: str, monkeypatch):
+    class OwnFlags(mockssh.sftp.SFTPHandle):
+        def __init__(self, file_obj, flags):
+            super().__init__(file_obj, flags)
+            self.flags = "rw"
+
+    def open_file(path, flags):
+        return OwnFlags(open(hello_file, "r+b", buffering=0), flags)
+
+    with open_with(server, monkeypatch, open_file) as client:
+        with client.open_sftp().open(hello_file, "r+") as f:
+            f.write(b"J")
+    with open(hello_file, "rb") as local:
+        assert local.read() == b"Jello world"
 
 
 windows_only = pytest.mark.skipif(sys.platform != "win32",

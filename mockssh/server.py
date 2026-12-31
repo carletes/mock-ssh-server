@@ -1,4 +1,5 @@
 import collections.abc
+import contextlib
 import errno
 import logging
 import os
@@ -133,6 +134,61 @@ class UserData:
         return public_key
 
 
+class _Users(collections.abc.MutableMapping):
+    """The users with keys, as {uid: (private_key_path, public_key)}.
+
+    This is what Server._users was in 0.9.1. Subclasses of Server read it and
+    write to it, so changes go to the user data.
+    """
+
+    def __init__(self, userdata):
+        self._userdata = userdata
+
+    def __getitem__(self, uid):
+        user_data = self._userdata[uid]
+        if user_data.credential_type != "key":
+            raise KeyError(uid)
+        return user_data.private_key_path, user_data.public_key
+
+    def __setitem__(self, uid, value):
+        private_key_path, public_key = value
+        user_data = UserData(private_key_path, public_key=value)
+        # Set here, because UserData would read the file if it is None
+        user_data.public_key = public_key
+        self._userdata[uid] = user_data
+
+    def __delitem__(self, uid):
+        if uid not in self:
+            raise KeyError(uid)
+        del self._userdata[uid]
+
+    def __iter__(self):
+        return iter([uid for uid, user_data in self._userdata.items()
+                     if user_data.credential_type == "key"])
+
+    def __len__(self):
+        return len(list(iter(self)))
+
+    def __repr__(self):
+        return repr(dict(self))
+
+
+class _Lock:
+    """A lock that is replaced by a new one when a server is copied."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc_info):
+        self._lock.__exit__(*exc_info)
+
+    def __reduce__(self):
+        return _Lock, ()
+
+
 class Handler(paramiko.ServerInterface):
     log = logging.getLogger(__name__)
 
@@ -151,6 +207,9 @@ class Handler(paramiko.ServerInterface):
             channel = self.transport.accept()
             if channel is None:
                 break
+            # For subclasses with their own check_channel_request() and
+            # handle_client()
+            self.command_queues.setdefault(channel.get_id(), Queue())
             t = threading.Thread(target=self.handle_client, args=(channel,))
             t.daemon = True
             t.start()
@@ -163,10 +222,13 @@ class Handler(paramiko.ServerInterface):
             # Elsewhere a command need not be valid UTF-8
             if sys.platform == "win32" and isinstance(command, bytes):
                 command = command.decode("utf-8")
-            with subprocess.Popen(command, shell=True,
-                                  stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE) as p:
+            p = subprocess.Popen(command, shell=True,
+                                 stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+            # Tests may replace Popen by something that is no context manager
+            with (p if hasattr(type(p), "__exit__")
+                  else contextlib.nullcontext()):
                 StreamTransfer(channel, p).run()
                 if p.returncode is None:
                     p.wait()
@@ -259,10 +321,9 @@ class Server(object):
         self._socket: socket.socket | None = None
         # Held to accept a client and to close the socket. Otherwise accept()
         # could use a descriptor that already belongs to another server.
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._thread: threading.Thread | None = None
         self._userdata = {}
-        self._users_cached = None
         for uid, credential in users.items():
             if isinstance(credential, collections.abc.Mapping):
                 self._userdata[uid] = UserData(credential)
@@ -270,38 +331,16 @@ class Server(object):
                 # Subclasses may override add_user()
                 self.add_user(uid, credential)
 
-    def __getstate__(self):
-        # Lets a server that is not running be copied
-        state = self.__dict__.copy()
-        del state["_lock"]
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        self._lock = threading.Lock()
-
     @property
     def _users(self):
-        if self._users_cached is None:
-            self._users_cached = {
-                k:(ud.private_key_path, ud.public_key)
-                for k, ud in self._userdata.items() if ud.credential_type == 'key'
-            }
-        return self._users_cached
+        return _Users(self._userdata)
 
     @_users.setter
     def _users(self, value):
         # Questionable, but backwards compatible if someone ever set
         # this directly. Obviously only supports using private keys.
-        self._users_cached = None
         self._userdata = {}
-        for uid, data in value.items():
-            private_key_path, public_key = data
-            self._userdata[uid] = UserData(
-                private_key_path,
-                public_key=public_key
-            )
-
+        self._users.update(value)
 
     def add_user(self, uid: str, private_key_path: str, keytype: str="ssh-rsa") -> None:
         user_data = UserData({
@@ -309,7 +348,6 @@ class Server(object):
             "private_key_path": private_key_path,
             "key_type": keytype,
         })
-        self._users_cached = None # invalidate cache
         self._userdata[uid] = user_data
 
     def __enter__(self) -> "Server":

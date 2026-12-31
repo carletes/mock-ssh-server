@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import re
@@ -94,8 +95,9 @@ class SFTPHandle(paramiko.SFTPHandle):
     def __init__(self, file_obj, flags=0, path=None):
         super(SFTPHandle, self).__init__(flags)
         self.file_obj = file_obj
-        self.flags = flags
-        self.path = path
+        # Not "flags" and "path", which subclasses may use for themselves
+        self._open_flags = flags
+        self._local_path = path
 
     @property
     def readfile(self):
@@ -106,25 +108,26 @@ class SFTPHandle(paramiko.SFTPHandle):
         return self.file_obj
 
     # Paramiko's read() and write() remember the position, but lose track of it
-    # when data is appended.
+    # when data is appended. Only the files that open() makes are handled here.
+    # Others may be any file-like object, and Paramiko asks less of them.
     @returns_sftp_error
     def read(self, offset, length):
         readfile = self.readfile
+        if type(readfile) is not io.FileIO:
+            return super(SFTPHandle, self).read(offset, length)
         readfile.seek(offset)
         return readfile.read(length)
 
     @returns_sftp_error
     def write(self, offset, data):
         writefile = self.writefile
-        if not self.flags & os.O_APPEND:
+        if type(writefile) is not io.FileIO:
+            return super(SFTPHandle, self).write(offset, data)
+        if not self._open_flags & os.O_APPEND:
             writefile.seek(offset)
         while data:
             # An unbuffered file may write only a part
-            written = writefile.write(data)
-            if written is None:
-                break  # A file-like object that does not say
-            data = data[written:]
-        writefile.flush()
+            data = data[writefile.write(data):]
         return paramiko.SFTP_OK
 
     def stat(self):
@@ -133,7 +136,7 @@ class SFTPHandle(paramiko.SFTPHandle):
 
     @returns_sftp_error
     def chattr(self, attrs):
-        return set_attributes(self.file_obj.fileno(), attrs, self.path)
+        return set_attributes(self.file_obj.fileno(), attrs, self._local_path)
 
 
 class SFTPServerInterface(paramiko.SFTPServerInterface):
