@@ -168,9 +168,14 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
             mode = "r"
         mode += "b"
         self.log.debug("open(%s): Mode: %s", path, mode)
-        # With a buffer, a read could return data that has changed since
-        return SFTPHandle(os.fdopen(fd, mode, buffering=0), flags,
-                          os.path.abspath(path))
+        try:
+            # With a buffer, a read could return data that has changed since
+            file_obj = os.fdopen(fd, mode, buffering=0)
+        except Exception:
+            # For example, path is a folder
+            os.close(fd)
+            raise
+        return SFTPHandle(file_obj, flags, os.path.abspath(path))
 
     @returns_sftp_error
     def stat(self, path):

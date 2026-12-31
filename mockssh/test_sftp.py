@@ -106,6 +106,27 @@ def test_read_sees_later_changes(sftp_client: SFTPClient, hello_file: str):
         assert f.read(3) == b"LLO"
 
 
+def test_failed_open_closes_descriptor(sftp_client: SFTPClient, hello_file: str, monkeypatch):
+    # Opening a folder fails like this on POSIX systems
+    opened, closed = [], []
+    close = os.close
+
+    def failing_fdopen(fd, *args, **kwargs):
+        opened.append(fd)
+        raise IsADirectoryError(errno.EISDIR, "Is a directory")
+
+    def recording_close(fd):
+        closed.append(fd)
+        close(fd)
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    monkeypatch.setattr(os, "close", recording_close)
+    with raises(IOError):
+        sftp_client.open(hello_file)
+    assert len(opened) == 1
+    assert opened[0] in closed
+
+
 def test_read_write_only_file(sftp_client: SFTPClient, hello_file: str):
     with sftp_client.open(hello_file, "a") as f:
         with raises(IOError):
@@ -443,26 +464,28 @@ def test_scp(scp, tmp_dir: str, options, direction: str):
 
 def test_no_exit_status_on_closed_channel(server, monkeypatch):
     start_subsystem = paramiko.SFTPServer.start_subsystem
-    finish_subsystem = paramiko.SFTPServer.finish_subsystem
     finished = threading.Event()
     closed = []
     statuses = []
 
     def start_and_wait_for_close(self, name, transport, channel):
+        # Only watch this session: one of an earlier test may still be ending
+        finish_subsystem = self.finish_subsystem
+
+        def finish():
+            finish_subsystem()
+            finished.set()
+
+        self.finish_subsystem = finish
+        channel.send_exit_status = statuses.append
+
         start_subsystem(self, name, transport, channel)
         deadline = time.monotonic() + 30
         while not channel.closed and time.monotonic() < deadline:
             time.sleep(0.01)
         closed.append(channel.closed)
 
-    def finish(self):
-        finish_subsystem(self)
-        finished.set()
-
     monkeypatch.setattr(paramiko.SFTPServer, "start_subsystem", start_and_wait_for_close)
-    monkeypatch.setattr(paramiko.SFTPServer, "finish_subsystem", finish)
-    monkeypatch.setattr(paramiko.Channel, "send_exit_status",
-                        lambda self, status: statuses.append(status))
 
     with server.client("sample-user") as c:
         c.open_sftp().close()
