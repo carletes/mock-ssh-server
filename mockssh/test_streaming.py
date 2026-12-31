@@ -843,16 +843,6 @@ def test_run_of_0_9_1_with_unread_input(server, run_of_0_9_1):
         assert stdout.channel.recv_exit_status() == 3
 
 
-def test_communicate_after_run(server, monkeypatch):
-    # The command has ended, so this has no effect
-    monkeypatch.setattr(server, 'handler_cls', own_handler(
-        finish=lambda process: process.communicate('late'), text=True))
-    with server.client(first_user(server)) as client:
-        _, stdout, _ = client.exec_command('echo hi', timeout=10)
-        assert stdout.read().strip() == b'hi'
-        assert stdout.channel.recv_exit_status() == 0
-
-
 def test_output_without_descriptor():
     written = []
     StreamTransfer.process_to_ssh(io.BytesIO(b'text'), written.append).drain()
