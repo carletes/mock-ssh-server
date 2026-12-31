@@ -70,13 +70,10 @@ Windows
 Releasing
 ---------
 
-Maintainers publish by creating a GitHub release whose tag matches the
-version in ``pyproject.toml`` (a leading ``v`` is allowed). A full release
-goes to PyPI; one marked as a pre-release goes to TestPyPI (first set a
-version such as ``0.10.0rc1``). The "pre-release" box decides the index,
-and PyPI takes only final versions. If publishing fails, use "Re-run
-failed jobs", not "Re-run all jobs": a new build has different hashes,
-which PyPI refuses for files that were already uploaded.
+Maintainers publish by creating a GitHub release with a tag. A full
+release goes to PyPI, one marked as a pre-release to TestPyPI. For a
+pre-release, set the version in ``pyproject.toml`` first (for example
+``0.10.0rc1``).
 
 
 .. _paramiko: http://www.paramiko.org/
