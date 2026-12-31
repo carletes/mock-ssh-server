@@ -12,27 +12,6 @@ __all__ = [
 ]
 
 
-class SFTPHandle(paramiko.SFTPHandle):
-
-    log = logging.getLogger(__name__)
-
-    def __init__(self, file_obj, flags=0):
-        super(SFTPHandle, self).__init__(flags)
-        self.file_obj = file_obj
-
-    @property
-    def readfile(self):
-        return self.file_obj
-
-    @property
-    def writefile(self):
-        return self.file_obj
-
-    def stat(self):
-        st = os.fstat(self.file_obj.fileno())
-        return paramiko.SFTPAttributes.from_stat(st)
-
-
 LOG = logging.getLogger(__name__)
 
 ERROR_PRIVILEGE_NOT_HELD = 1314
@@ -69,6 +48,69 @@ def returns_sftp_error(func: Callable) -> Callable:
             return paramiko.SFTP_FAILURE
 
     return wrapped
+
+
+def set_attributes(file, attrs, path=None):
+    """Apply the attributes a client sent to a path or an open descriptor.
+
+    With a descriptor, path is the path it was opened with.
+    """
+    # Windows has no os.chown. Check first, so that a request which also
+    # sets other attributes is not partly applied.
+    if attrs.st_uid is not None and not hasattr(os, "chown"):
+        return paramiko.SFTP_OP_UNSUPPORTED
+    if attrs.attr:
+        # Extended attributes
+        return paramiko.SFTP_OP_UNSUPPORTED
+
+    # The size comes first, because changing it also changes the times, and
+    # the new mode may not allow it.
+    if attrs.st_size is not None:
+        os.truncate(file, attrs.st_size)
+
+    if sys.platform == "win32" and path is not None:
+        # Windows can't change the times of a descriptor, or its mode before
+        # Python 3.13. An open file can't be renamed or replaced there, so the
+        # path still leads to it.
+        file = path
+
+    if attrs.st_mode is not None:
+        os.chmod(file, attrs.st_mode)
+
+    if attrs.st_atime is not None:
+        os.utime(file, (attrs.st_atime, attrs.st_mtime))
+
+    # Last, because the new owner may be somebody else
+    if attrs.st_uid is not None:
+        os.chown(file, attrs.st_uid, attrs.st_gid)
+
+    return paramiko.SFTP_OK
+
+
+class SFTPHandle(paramiko.SFTPHandle):
+
+    log = logging.getLogger(__name__)
+
+    def __init__(self, file_obj, flags=0, path=None):
+        super(SFTPHandle, self).__init__(flags)
+        self.file_obj = file_obj
+        self.path = path
+
+    @property
+    def readfile(self):
+        return self.file_obj
+
+    @property
+    def writefile(self):
+        return self.file_obj
+
+    def stat(self):
+        st = os.fstat(self.file_obj.fileno())
+        return paramiko.SFTPAttributes.from_stat(st)
+
+    @returns_sftp_error
+    def chattr(self, attrs):
+        return set_attributes(self.file_obj.fileno(), attrs, self.path)
 
 
 class SFTPServerInterface(paramiko.SFTPServerInterface):
@@ -109,7 +151,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
             mode = "r"
         mode += "b"
         self.log.debug("open(%s): Mode: %s", path, mode)
-        return SFTPHandle(os.fdopen(fd, mode), flags)
+        return SFTPHandle(os.fdopen(fd, mode), flags, os.path.abspath(path))
 
     @returns_sftp_error
     def stat(self, path):
@@ -172,24 +214,7 @@ class SFTPServerInterface(paramiko.SFTPServerInterface):
     @returns_sftp_error
     def chattr(self, path, attrs):
         path = local_path(path)
-        # Windows has no os.chown. Check first, so that a request which also
-        # sets the mode is not partly applied.
-        if attrs.st_uid is not None and not hasattr(os, "chown"):
-            return paramiko.SFTP_OP_UNSUPPORTED
-
-        if attrs.st_mode is not None:
-            try:
-                os.chmod(path, attrs.st_mode)
-            except OSError as e:
-                return SFTPServer.convert_errno(e.errno)
-
-        if attrs.st_uid is not None:
-            try:
-                os.chown(path, attrs.st_uid, attrs.st_gid)
-            except OSError as e:
-                return SFTPServer.convert_errno(e.errno)
-
-        return paramiko.SFTP_OK
+        return set_attributes(path, attrs)
 
     @returns_sftp_error
     def rename(self, src, dst):
@@ -224,3 +249,10 @@ class SFTPServer(paramiko.SFTPServer):
         kwargs["sftp_si"] = SFTPServerInterface
         super(SFTPServer, self).__init__(channel, name, server, *largs,
                                          **kwargs)
+
+    def start_subsystem(self, name, transport, channel):
+        super(SFTPServer, self).start_subsystem(name, transport, channel)
+        # Without an exit status, scp fails after copying the files. On a closed
+        # channel it breaks the protocol, and clients may drop the connection.
+        if not channel.closed:
+            channel.send_exit_status(0)
